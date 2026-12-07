@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Highlight — нейтральный экран проверки</title>
+<style>
+  :root { color-scheme: light; --bg: #eee; --fg: #222; --stripe: #aaa; }
+  :root[data-background="dark"] { color-scheme: dark; --bg: #222; --fg: #eee; --stripe: #666; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 1rem system-ui, sans-serif; }
+  main { width: min(85%, 52rem); margin: 22vh auto 2rem; }
+  #pattern {
+    display: grid; place-items: center; min-height: 10rem;
+    border: solid 1px var(--fg);
+    background: repeating-linear-gradient(90deg, var(--bg) 0 24px, var(--stripe) 24px 48px);
+  }
+  #pattern span { padding: .25em .5em; background: var(--bg); font: bold 1.5rem monospace; }
+  #ink-reference {
+    min-height: 4rem;
+    background: #808080;
+    border: solid 1px var(--fg);
+  }
+  button { font: inherit; }
+</style>
+<main>
+  <h1>Экран проверки разметки</h1>
+  <p>Выбери фон до включения Highlight. Эта кнопка не меняет тему приложений Windows.</p>
+  <p><button id="background" type="button" aria-pressed="false">Тёмный фон</button></p>
+  <div id="pattern"><span>КОНТРОЛЬ</span></div>
+  <p>Проведи границу фигуры поперёк полос. Сравни вид полос внутри и снаружи фигуры.</p>
+  <p id="ink-label">Серая полоса для сравнения цвета пометок в обеих темах Windows.</p>
+  <div id="ink-reference" role="img" aria-labelledby="ink-label"></div>
+</main>
+<script>
+  const button = document.getElementById('background');
+  button.addEventListener('click', () => {
+    const dark = button.getAttribute('aria-pressed') !== 'true';
+    button.setAttribute('aria-pressed', String(dark));
+    document.documentElement.dataset.background = dark ? 'dark' : 'light';
+  });
+</script>
+</html>

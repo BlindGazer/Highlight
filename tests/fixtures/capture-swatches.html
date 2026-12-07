@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Highlight — контрольные плашки захвата</title>
+  <style>
+    :root { color-scheme: light; }
+    body { margin: 0; color: #111; background: #f4f4f4; font: 18px system-ui, sans-serif; }
+    main { max-width: 720px; margin: 120px auto 0; padding-inline: 16px; }
+    input { font: inherit; }
+    output { display: block; min-height: 2.4em; font: bold 32px monospace; overflow-wrap: anywhere; }
+    .swatches { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+    .swatches div { height: 90px; }
+    body::after { content: ''; position: fixed; inset: 0; background: rgba(0,0,0,var(--veil,0)); pointer-events: none; z-index: 1; }
+    .swatches .variant { position: relative; z-index: 2; }
+    fieldset { margin: 16px 0 0; }
+    fieldset label { display: inline-block; margin-right: 12px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Контрольные плашки захвата</h1>
+    <label for="attempt">Метка попытки</label>
+    <input id="attempt" maxlength="16" value="КОНТРОЛЬ" autocomplete="off" spellcheck="false">
+    <output id="visible-attempt" for="attempt"></output>
+    <section class="swatches" aria-label="Контрольные цвета">
+      <div data-rgb="181818" style="background:#181818"></div>
+      <div data-rgb="808080" style="background:#808080"></div>
+      <div data-rgb="ececec" style="background:#ececec"></div>
+      <div data-rgb="af3232" style="background:#af3232"></div>
+      <div data-rgb="31864a" style="background:#31864a"></div>
+      <div data-rgb="3661a6" style="background:#3661a6"></div>
+    </section>
+    <fieldset id="controls">
+      <legend>Только для независимого эталона</legend>
+      <label>Вуаль, % <input id="veil" type="number" min="0" max="60" step="1" value="0" style="width:5em"></label>
+      <label>Плашка <select id="swatch">
+        <option value="0">Тёмная</option><option value="1">Серая</option><option value="2" selected>Светлая</option>
+        <option value="3">Красная</option><option value="4">Зелёная</option><option value="5">Синяя</option>
+      </select></label>
+      <label>Канал <select id="channel">
+        <option value="0">R</option><option value="1">G</option><option value="2">B</option>
+      </select></label>
+      <label>Отклонение <select id="delta">
+        <option value="-3">−3</option><option value="0" selected>0</option><option value="3">+3</option>
+      </select></label>
+      <button type="button" id="reset">Вернуть чистый контроль</button>
+    </fieldset>
+  </main>
+  <script>
+    const input = document.getElementById('attempt');
+    const output = document.getElementById('visible-attempt');
+    const controls = document.getElementById('controls');
+    const veil = document.getElementById('veil');
+    const swatch = document.getElementById('swatch');
+    const channel = document.getElementById('channel');
+    const delta = document.getElementById('delta');
+    const patches = [...document.querySelectorAll('.swatches [data-rgb]')];
+
+    function updateControl() {
+      const percent = Math.max(0, Math.min(Number(veil.max), veil.valueAsNumber || 0));
+      document.body.style.setProperty('--veil', percent / 100);
+      const offset = Number(delta.value);
+      for (const [index, patch] of patches.entries()) {
+        patch.classList.toggle('variant', offset !== 0 && index === Number(swatch.value));
+        if (!patch.classList.contains('variant')) {
+          patch.style.backgroundColor = '#' + patch.dataset.rgb;
+          continue;
+        }
+        // Draw the variant above the CSS veil: ±3 applies to the nominal
+        // composited RGB, not the input color before dimming.
+        const rgb = patch.dataset.rgb.match(/../g).map(hex =>
+          Math.round(parseInt(hex, 16) * (100 - percent) / 100));
+        const component = Number(channel.value);
+        rgb[component] = Math.max(0, Math.min(255, rgb[component] + offset));
+        patch.style.backgroundColor = `rgb(${rgb.join(', ')})`;
+      }
+    }
+
+    controls.addEventListener('input', updateControl);
+    document.getElementById('reset').addEventListener('click', () => {
+      veil.value = '0';
+      delta.value = '0';
+      updateControl();
+    });
+    function showAttempt() {
+      output.textContent = input.value.trim() || 'НЕТ МЕТКИ';
+    }
+    input.addEventListener('input', showAttempt);
+    showAttempt();
+  </script>
+</body>
+</html>

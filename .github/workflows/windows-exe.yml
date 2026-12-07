@@ -1,0 +1,31 @@
+name: Build Windows EXE
+
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install stable Rust for Windows x64
+        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+      - name: Run unit tests
+        run: cargo +stable-x86_64-pc-windows-msvc test --locked --release --bin highlight
+      - name: Build Highlight
+        run: cargo +stable-x86_64-pc-windows-msvc build --locked --release --bin highlight
+      - name: Include the license beside the executable
+        run: Copy-Item LICENSE.md target/release/LICENSE.md
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: highlight-windows-x64-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            target/release/highlight.exe
+            target/release/LICENSE.md
+          if-no-files-found: error
+          retention-days: 14
