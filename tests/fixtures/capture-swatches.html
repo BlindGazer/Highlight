@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Highlight — контрольные плашки захвата</title>
+  <style>
+    :root { color-scheme: light; }
+    body { margin: 0; color: #111; background: #f4f4f4; font: 18px system-ui, sans-serif; }
+    main { max-width: 720px; margin: 120px auto 0; padding-inline: 16px; }
+    input { font: inherit; }
+    output { display: block; min-height: 2.4em; font: bold 32px monospace; overflow-wrap: anywhere; }
+    .swatches { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+    .swatches div { height: 90px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Контрольные плашки захвата</h1>
+    <label for="attempt">Метка попытки</label>
+    <input id="attempt" maxlength="16" value="КОНТРОЛЬ" autocomplete="off" spellcheck="false">
+    <output id="visible-attempt" for="attempt"></output>
+    <section class="swatches" aria-label="Контрольные цвета">
+      <div style="background:#181818"></div>
+      <div style="background:#808080"></div>
+      <div style="background:#ececec"></div>
+      <div style="background:#af3232"></div>
+      <div style="background:#31864a"></div>
+      <div style="background:#3661a6"></div>
+    </section>
+  </main>
+  <script>
+    const input = document.getElementById('attempt');
+    const output = document.getElementById('visible-attempt');
+    function showAttempt() {
+      output.textContent = input.value.trim() || 'НЕТ МЕТКИ';
+    }
+    input.addEventListener('input', showAttempt);
+    showAttempt();
+  </script>
+</body>
+</html>
