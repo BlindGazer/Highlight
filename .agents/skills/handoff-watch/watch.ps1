@@ -7,7 +7,7 @@ $ErrorActionPreference='Stop'
 $Root=(Resolve-Path -LiteralPath $Root).Path
 if ($TestFixture -and !(Test-Path -LiteralPath (Join-Path $Root '.handoff-test-fixture'))) { throw 'Test fixture marker missing' }
 if ($Role -ne 'analyst' -and (!$Feature -or $Feature -match '(^/|\\|:|(?:^|/)\.{1,2}(?:/|$))')) {throw 'Provide the verified feature key'}
-$dir=Join-Path $Root '.handoff'
+$dir=Join-Path $Root '.agents/.handoff'
 function Scan {
  $map=@{}
  if(Test-Path -LiteralPath $dir){foreach($f in Get-ChildItem -LiteralPath $dir -Recurse -Force -File){

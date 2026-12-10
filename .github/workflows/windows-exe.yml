@@ -1,31 +1,93 @@
 name: Build Windows EXE
 
-on: [push, workflow_dispatch]
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  check:
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          fetch-depth: 0
           persist-credentials: false
-      - name: Install stable Rust for Windows x64
-        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
-      - name: Run unit tests
-        run: cargo +stable-x86_64-pc-windows-msvc test --locked --release --bin highlight
-      - name: Build Highlight
-        run: cargo +stable-x86_64-pc-windows-msvc build --locked --release --bin highlight
-      - name: Include the license beside the executable
-        run: Copy-Item LICENSE.md target/release/LICENSE.md
-      - name: Upload executable
-        uses: actions/upload-artifact@v4
+      - name: Check the proposed merge and release policy
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if ($env:BASE -and $env:BASE -notmatch '^0+$') { python -B scripts/release/version.py check --base $env:BASE } else { python -B scripts/release/version.py check }
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B scripts/release/publish.py check-notes
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B -m unittest discover -s tests/release
+      - run: cargo +stable test --locked --release --bin highlight
+
+  package:
+    needs: check
+    if: >-
+      github.event_name == 'push' || (github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (startsWith(github.head_ref, 'feature/') || startsWith(github.head_ref, 'bugfix/')))
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          name: highlight-windows-x64-${{ github.sha }}-${{ github.run_attempt }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python -B scripts/release/version.py check
+      - run: cargo +stable test --locked --release --bin highlight
+      - run: cargo +stable build --locked --release --bin highlight
+      - name: Qualify both exact release assets
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $app = 'target/local-preview/current/highlight.exe'
+          New-Item -ItemType Directory -Force (Split-Path $app) | Out-Null
+          Copy-Item target/release/highlight.exe $app
+          python -B -c "from pathlib import Path; import sys; license=Path('LICENSE.md').read_bytes(); sys.exit(0 if license and license in Path('$app').read_bytes() else 'Missing embedded license')"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash $app).Hash
+          python -m pip install Pillow==11.3.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # Hosted runners are elevated. Run the existing qualification unchanged in the
+          # interactive user's limited token, not as a service or on the input desktop.
+          $argsLine = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}\packaging\build.ps1" -ExpectedSha256 {1} -Python "{2}"' -f $PWD,$hash,(Get-Command python).Source
+          $action = New-ScheduledTaskAction -Execute (Get-Command pwsh).Source -Argument $argsLine -WorkingDirectory $PWD.Path
+          $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+          $task = 'Highlight-qualify-' + [guid]::NewGuid().ToString('N')
+          Register-ScheduledTask -TaskName $task -Principal $principal -Action $action | Out-Null
+          try {
+            $prior = (Get-ScheduledTaskInfo -TaskName $task).LastRunTime
+            Start-ScheduledTask -TaskName $task
+            $deadline = (Get-Date).AddMinutes(12)
+            do {
+              Start-Sleep -Seconds 1
+              $info = Get-ScheduledTaskInfo -TaskName $task
+              if ((Get-Date) -gt $deadline) { throw 'Package qualification timed out' }
+            } while ($info.LastRunTime -eq $prior -or (Get-ScheduledTask -TaskName $task).State -in 'Running','Queued')
+            if ($info.LastTaskResult -ne 0) { throw "Limited-token package qualification failed: $($info.LastTaskResult)" }
+          } finally {
+            Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $task -Confirm:$false
+          }
+          if ((Get-FileHash $app).Hash -ne $hash) { throw 'Portable changed during qualification' }
+          python -B scripts/release/publish.py manifest
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: qualified-${{ github.run_attempt }}
           path: |
-            target/release/highlight.exe
-            target/release/LICENSE.md
+            target/local-preview/current/highlight.exe
+            target/local-preview/package/Highlight-Setup-x64.exe
+            target/local-preview/manifest.json
           if-no-files-found: error
           retention-days: 14

@@ -1967,7 +1967,9 @@ name = "highlight"
 version = "0.1.0-alpha.7"
 dependencies = [
  "gpui",
+ "raw-window-handle",
  "windows",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 

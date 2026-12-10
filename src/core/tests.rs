@@ -9,10 +9,22 @@ const RECT: Tool = Tool::Outline(Outline::Rectangle);
 #[test]
 fn palette_has_five_distinct_swatches_and_only_automatic_follows_the_theme() {
     let [automatic, ..] = InkSelection::SWATCHES;
+    assert_eq!(
+        InkSelection::SWATCHES,
+        [
+            InkSelection::Automatic,
+            InkSelection::Carmine,
+            InkSelection::Amber,
+            InkSelection::Green,
+            InkSelection::Blue,
+        ]
+    );
     let light = InkSelection::SWATCHES.map(|ink| ink.rgb(true));
     let dark = InkSelection::SWATCHES.map(|ink| ink.rgb(false));
     assert_eq!(automatic, InkSelection::default());
-    assert_eq!(light[0], [0x39; 3]);
+    assert_eq!(light, [
+        [0x39; 3], [0xca, 0x35, 0x38], [0xd6, 0x8b, 0x04], [0x27, 0x83, 0x45], [0x24, 0x69, 0xbf],
+    ]);
     assert_eq!(dark[0], [0xe6; 3]);
     assert_eq!(light[1..], dark[1..]);
     for (index, rgb) in light.into_iter().enumerate() {
@@ -46,7 +58,12 @@ fn style_is_captured_when_each_stroke_begins() {
     assert_eq!(drawing.release(Primary, B), Some(true));
     assert!(drawing.begin(Primary, Tool::Freehand, selected, B));
     assert_eq!(drawing.release(Primary, A), Some(true));
+    // Returning to the original tool and width must affect the next stroke only.
+    assert!(drawing.begin(Primary, Tool::Freehand, pen, A));
+    assert_eq!(drawing.release(Primary, B), Some(true));
     let marks: Vec<_> = drawing.marks().collect();
+    assert_eq!(marks.len(), 3);
+    assert_eq!(marks[2].style, pen);
     assert_eq!(marks[0].style, pen);
     assert_eq!(marks[1].style, selected);
     assert_eq!(marks[0].style.brush.opacity(), 255);

@@ -158,12 +158,14 @@ fn save_to(dir: &Path, percent: u8) -> io::Result<()> {
 }
 pub(super) fn store_folder(folder: Option<&Path>) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
+    let state = settings_dir()?;
+    let _pins = folder.map(|path| super::drafts::pin_destination(&state, path)).transpose()?;
     let bytes: Vec<u8> = folder
         .into_iter()
         .flat_map(|p| p.as_os_str().encode_wide())
         .flat_map(u16::to_le_bytes)
         .collect();
-    replace_setting(&settings_dir()?, "draft-folder.bin", &bytes)
+    replace_setting(&state, "draft-folder.bin", &bytes)
 }
 pub(super) fn load_folder() -> io::Result<Option<PathBuf>> {
     use std::os::windows::ffi::OsStringExt;

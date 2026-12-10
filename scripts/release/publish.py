@@ -1,0 +1,252 @@
+"""Build-side manifest and trusted, serialized GitHub Release reconciliation."""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tomllib
+import zipfile
+
+FILES = ('current/highlight.exe', 'package/Highlight-Setup-x64.exe')
+ROOT = Path('target/local-preview')
+SHA = re.compile('[0-9a-f]{40}')
+VERSION = re.compile(r'\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?', re.ASCII)
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def git(*args):
+    return subprocess.check_output(['git', *args])
+
+
+def fetch(ref):
+    # Checkout deliberately persists no credentials. Authenticate only github.com, in this process.
+    git('-c', 'credential.https://github.com.helper=', '-c', 'credential.https://github.com.helper=!gh auth git-credential',
+        'fetch', '--no-tags', 'origin', ref)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def manifest():
+    record = dict(commit=git('rev-parse', 'HEAD').decode().strip(), before=os.getenv('BEFORE'),
+                  hashes={name: digest((ROOT / name).read_bytes()) for name in FILES})
+    (ROOT / 'manifest.json').write_text(json.dumps(record), encoding='utf-8')
+
+
+def qualified(blob, commit, archive_digest):
+    require('sha256:' + digest(blob) == archive_digest, 'Artifact digest mismatch')
+    with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+        entries = [entry for entry in archive.infolist() if not entry.is_dir()]
+        require(sorted(x.filename for x in entries) == sorted((*FILES, 'manifest.json')), 'Unexpected artifact members')
+        require(all(0 < x.file_size < 512 * 1024**2 for x in entries), 'Unexpected member size')
+        record = json.loads(archive.read('manifest.json'))
+        require(record['commit'] == commit, 'Artifact HEAD mismatch')
+        data = {name: archive.read(name) for name in FILES}
+        require(record['hashes'] == {n: digest(b) for n, b in data.items()}, 'Asset digest mismatch')
+        return record, {n.split('/')[-1]: b for n, b in data.items()}
+
+
+class GitHub:
+    def __init__(self, repo):
+        self.prefix = f'repos/{repo}/'
+
+    def raw(self, path, *args, data=None):
+        return subprocess.check_output(['gh', 'api', self.prefix + path, *args], input=data)
+
+    def api(self, path, method='GET', **fields):
+        args = ['-X', method]
+        if fields:
+            args += ['--input', '-']
+        out = self.raw(path, *args, data=json.dumps(fields).encode() if fields else None)
+        return json.loads(out) if out else None
+
+    def releases(self):
+        return [item for page in json.loads(self.raw('releases?per_page=100', '--paginate', '--slurp')) for item in page]
+
+    def upload(self, rid, name, data):
+        # Fixed GitHub upload host; never forward a token to an artifact-provided URL.
+        import urllib.request
+        url = f'https://uploads.github.com/{self.prefix}releases/{rid}/assets?name={name}'
+        request = urllib.request.Request(url, data=data, headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                                                                  'Content-Type': 'application/octet-stream'})
+        with urllib.request.urlopen(request, timeout=180) as result:
+            return json.load(result)
+
+
+def eligible(pr, repo):
+    return (pr['head']['repo'] or {}).get('full_name') == repo and pr['head']['ref'].startswith(('feature/', 'bugfix/'))
+
+
+def current(pr, repo, commit):
+    return eligible(pr, repo) and pr['state'] == 'open' and pr['base']['ref'] == 'main' and pr['head']['sha'] == commit
+
+
+NOTES = 'docs/current-release.md'
+
+
+def release_notes(text):
+    text = text.replace('\r\n', '\n').strip()
+    headings = re.findall(r'^## (.+)$', text, re.M)
+    require(headings == ['Русский', 'English'] and text.startswith('## Русский\n'), 'Expected Russian and English release notes')
+    for section in re.split(r'^## (?:Русский|English)$', text, flags=re.M)[1:]:
+        require(re.search(r'^- [^\s].*$', section, re.M), 'Missing release note bullet')
+    return text
+
+
+def owned_preview(body, number):
+    return (body or '').partition('\n')[0] == f'Highlight preview for PR #{number}'
+
+
+def preview_tag(branch):
+    category, _, stem = branch.partition('/')
+    require(category in ('feature', 'bugfix'), 'Unexpected branch category')
+    stem = re.sub(r'^h[0-9]+(?:-|$)', '', stem)
+    require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', stem) and '..' not in stem
+            and not stem.endswith(('.', '.lock')) and not re.fullmatch('v' + VERSION.pattern, stem),
+            'Expected a branch description distinct from a version tag')
+    return stem
+
+
+def remove_old(api, number, keep, guard, branch_tag):
+    legacy = re.compile(rf'pr-{number}-v{VERSION.pattern}')
+    for item in api.releases():
+        tag = item['tag_name']
+        match = tag == branch_tag or legacy.fullmatch(tag)
+        if not match or tag == keep or not item['prerelease'] or not owned_preview(item['body'], number):
+            continue
+        require(guard(), 'PR state changed before cleanup')
+        # Never delete a manually replaced or annotated tag. Drafts need not have a ref.
+        refs = api.api('git/matching-refs/tags/' + tag)
+        ref = next((r for r in refs if r['ref'] == 'refs/tags/' + tag), None)
+        require(SHA.fullmatch(item['target_commitish']) and (not ref or (ref['object']['type'] == 'commit' and
+                ref['object']['sha'] == item['target_commitish'])), 'Tag ownership changed')
+        if ref:
+            api.api('git/refs/tags/' + tag, 'DELETE')
+        api.api('releases/' + str(item['id']), 'DELETE')
+
+
+def publish(api, tag, commit, note, prerelease, files, guard, preview_number=None):
+    wanted = {n: 'sha256:' + digest(b) for n, b in files.items()}
+    previous = next((r for r in api.releases() if r['tag_name'] == tag), None)
+    ref = next((r for r in api.api('git/matching-refs/tags/' + tag) if r['ref'] == 'refs/tags/' + tag), None)
+    if previous and preview_number and previous['target_commitish'] != commit:
+        require(previous['prerelease'] and owned_preview(previous['body'], preview_number) and
+                SHA.fullmatch(previous['target_commitish']) and (not ref or (ref['object']['type'] == 'commit' and
+                ref['object']['sha'] == previous['target_commitish'])), 'Preview ownership changed')
+        require(guard(), 'Superseded before replacing preview')
+        if ref:
+            api.api('git/refs/tags/' + tag, 'DELETE')
+        api.api(f"releases/{previous['id']}", 'DELETE')
+        previous = ref = None
+    require(not ref or (previous and ref['object']['type'] == 'commit' and ref['object']['sha'] == commit), 'Tag collision')
+    require(guard(), 'Superseded before publication')
+    if previous:
+        require(previous['body'] == note and previous['target_commitish'] == commit and previous['prerelease'] == prerelease, 'Release collision')
+        if not previous['draft']:
+            require(ref and {a['name']: a['digest'] for a in previous['assets']} == wanted, 'Immutable release differs')
+            return
+        release = previous
+    else:
+        release = api.api('releases', 'POST', tag_name=tag, target_commitish=commit, draft=True,
+                          name=tag, body=note, prerelease=prerelease, make_latest='false')
+    rid = release['id']
+    existing = {a['name']: a for a in release['assets']}
+    require(not existing.keys() - files.keys(), 'Unexpected draft asset')
+    for name, data in files.items():
+        asset = existing.get(name)
+        if asset and asset.get('digest') != wanted[name]:
+            api.api(f"releases/assets/{asset['id']}", 'DELETE')
+            asset = None
+        asset = asset or api.upload(rid, name, data)
+        require(asset['digest'] == wanted[name] and asset['state'] == 'uploaded', 'Upload verification failed')
+    require(guard(), 'Superseded before releasing draft')
+    api.api(f'releases/{rid}', 'PATCH', draft=False, make_latest='false' if prerelease else 'true')
+
+
+def cargo_version(sha):
+    require(SHA.fullmatch(sha), 'Invalid commit')
+    value = tomllib.loads(git('show', sha + ':Cargo.toml').decode())['package']['version']
+    require(VERSION.fullmatch(value), 'Unsupported package version')
+    return value
+
+
+def reconcile(event, repo):
+    api = GitHub(repo)
+    if 'workflow_run' not in event:
+        n = int(event['number'])
+        def cleanup():
+            pr = api.api(f'pulls/{n}')
+            return eligible(pr, repo) and (pr['state'] == 'closed' or pr['base']['ref'] != 'main')
+        if cleanup():
+            remove_old(api, n, None, cleanup, preview_tag(event['pull_request']['head']['ref']))
+        return
+    run = event['workflow_run']
+    require(run['path'] == '.github/workflows/windows-exe.yml' and run['conclusion'] == 'success', 'Unexpected producer')
+    if run['head_repository']['full_name'] != repo:
+        return
+    commit = run['head_sha']
+    require(SHA.fullmatch(commit), 'Unexpected verified commit')
+    n = None
+    if run['event'] == 'pull_request':
+        prs = run['pull_requests']
+        if len(prs) != 1:
+            return
+        n = int(prs[0]['number'])
+        def guard():
+            return current(api.api(f'pulls/{n}'), repo, commit)
+    elif run['event'] == 'push' and run['head_branch'] == 'main':
+        def guard():
+            tip = api.api('git/ref/heads/main')['object']['sha']
+            if tip == commit:
+                return True
+            # A subsequent docs-only push must not lose the pending version release.
+            require(SHA.fullmatch(tip), 'Invalid main tip')
+            fetch('refs/heads/main')
+            return (cargo_version(tip) == cargo_version(commit) and
+                    git('merge-base', tip, commit).decode().strip() == commit)
+    else:
+        return
+    if not guard():
+        return
+    if n:
+        # Checkout is main only. Fetch objects via a fixed numeric PR ref, never execute them.
+        fetch(f'refs/pull/{n}/head')
+        require(not git('diff', '--name-only', 'HEAD', commit, '--', '.github/workflows/windows-exe.yml',
+                        'packaging/build.ps1', 'tests/check_removal_routes.ps1', 'tests/probe_start_link.py',
+                        'tests/probe_uninstall_ui.py', 'tests/check_windows_lifecycle.py', 'tests/probe_acceptance_windows.py',
+                        'scripts/release/publish.py'), 'Qualification inputs differ from trusted main')
+    version = cargo_version(commit)
+    rows = api.api(f"actions/runs/{int(run['id'])}/artifacts?name=qualified-{int(run['run_attempt'])}")['artifacts']
+    require(len(rows) == 1 and not rows[0]['expired'], 'Missing unique qualified artifact')
+    artifact = rows[0]
+    record, files = qualified(api.raw(f"actions/artifacts/{int(artifact['id'])}/zip"), commit, artifact['digest'])
+    if not n:
+        before = record['before']
+        require(before != '0' * 40, 'No previous main version to compare')
+        if cargo_version(before) == version:
+            return
+    tag = preview_tag(run['head_branch']) if n else 'v' + version
+    notes = release_notes(git('show', commit + ':' + NOTES).decode('utf-8'))
+    body = f'Highlight preview for PR #{n}\n\n{notes}' if n else notes
+    publish(api, tag, commit, body, bool(n) or '-' in version, files, guard, n)
+    if n:
+        remove_old(api, n, tag, guard, tag)
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['check-notes']:
+        release_notes(Path(NOTES).read_text(encoding='utf-8'))
+    elif sys.argv[1:] == ['manifest']:
+        manifest()
+    elif sys.argv[1:] == ['reconcile']:
+        reconcile(json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text()), os.environ['GITHUB_REPOSITORY'])
+    else:
+        sys.exit('usage: publish.py manifest|reconcile')

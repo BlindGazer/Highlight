@@ -1,10 +1,13 @@
 use super::{STATE, launch_capture, settings};
 use crate::core::{Brush, InkSelection, Outline, Tool};
+#[cfg(test)]
 #[path = "color_menu.rs"]
 mod color_menu;
+#[cfg(test)]
 #[path = "shape_menu.rs"]
 mod shape_menu;
 use std::{io, num::NonZeroU8, ptr::null_mut};
+#[cfg(test)]
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::{
     Win32::{
@@ -22,7 +25,7 @@ use windows_sys::{
 
 #[path = "panel_layout.rs"]
 mod layout;
-pub(super) use layout::{HEIGHT, WIDTH, fit, scale};
+pub(super) use layout::{HEIGHT, WIDTH, fit, ink_group, scale};
 const DIM: usize = 10;
 const PEN: usize = 11;
 const MARKER: usize = 12;
@@ -79,6 +82,8 @@ pub(super) fn create(panel: HWND, instance: HINSTANCE, dim: u8) -> io::Result<()
             w!("Затемнение экрана"),
         ];
         for (index, id) in ROW.into_iter().chain([DIM]).enumerate() {
+            // Legacy controls exist only in the native regression fixture.
+            if !cfg!(test) && matches!(id, SHAPE_STYLE | COLOR) { continue; }
             let label = labels[index];
             let (class, style) = if id == DIM {
                 (TRACKBAR_CLASSW, WS_TABSTOP | TBS_NOTICKS)
@@ -134,8 +139,11 @@ pub(super) fn create(panel: HWND, instance: HINSTANCE, dim: u8) -> io::Result<()
 pub(super) unsafe fn arrange(panel: HWND, dpi: u32) {
     unsafe {
         for (index, id) in ROW.into_iter().enumerate() {
-            let (x, y, w, h) = layout::command(index, dpi);
-            MoveWindow(GetDlgItem(panel, id as i32), x, y, w, h, 1);
+            let control = GetDlgItem(panel, id as i32);
+            if !control.is_null() {
+                let (x, y, w, h) = layout::command(index, dpi);
+                MoveWindow(control, x, y, w, h, 1);
+            }
         }
         MoveWindow(
             GetDlgItem(panel, DIM as i32),
@@ -148,6 +156,22 @@ pub(super) unsafe fn arrange(panel: HWND, dpi: u32) {
         ShowWindow(GetDlgItem(panel, DIM as i32), SW_HIDE);
     }
 }
+pub(super) fn focus_ink_neighbor(panel: HWND, backwards: bool) -> bool {
+    // SAFETY: The panel and adjacent controls are owned by this GUI thread.
+    unsafe {
+        let target = GetDlgItem(panel, if backwards { OVAL } else { SIZE_3 } as i32);
+        if target.is_null() || IsWindowEnabled(target) == 0 || IsWindowVisible(target) == 0 {
+            return false;
+        }
+        SetForegroundWindow(panel);
+        if GetForegroundWindow() != panel {
+            return false;
+        }
+        SetFocus(target);
+        GetForegroundWindow() == panel && GetFocus() == target
+    }
+}
+
 pub(super) unsafe fn keyboard(msg: &MSG, input: HWND, panel: HWND) -> bool {
     if !STATE.with_borrow(|s| s.active) {
         return false;
@@ -156,6 +180,19 @@ pub(super) unsafe fn keyboard(msg: &MSG, input: HWND, panel: HWND) -> bool {
     unsafe {
         let in_panel = msg.hwnd == panel || IsChild(panel, msg.hwnd) != 0;
         if msg.message == WM_KEYDOWN {
+            #[cfg(not(test))]
+            if in_panel && msg.wParam == VK_TAB as usize
+                && [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN].into_iter().all(|key| GetKeyState(key as i32) >= 0)
+            {
+                let backwards = GetKeyState(VK_SHIFT as i32) < 0;
+                let id = GetDlgCtrlID(msg.hwnd) as usize;
+                if (id == OVAL && !backwards) || (id == SIZE_3 && backwards) {
+                    use crate::ui::ink_buttons::Command;
+                    if super::ink_windows::focus(if backwards { Command::Palette } else { Command::Shape }) {
+                        return true;
+                    }
+                }
+            }
             if (msg.hwnd == input || in_panel) && msg.wParam == VK_F6 as usize {
                 if in_panel {
                     SetFocus(input);
@@ -244,8 +281,7 @@ pub(super) unsafe fn command(panel: HWND, id: usize) {
                     );
                 }
             }
-            COLOR => choose_palette(panel),
-            SHAPE_STYLE => choose_shape_style(panel),
+
             SIZE_3 | SIZE_5 | SIZE_8 => {
                 for (button, width) in WIDTHS {
                     if button == id {
@@ -386,6 +422,7 @@ pub(super) unsafe fn verify_widgets(panel: HWND) {
         assert!(STATE.with_borrow(|s| s.style.brush == Brush::Pen));
     }
 }
+#[cfg(test)]
 unsafe fn with_style_menu<T>(run: impl FnOnce() -> T) -> Option<T> {
     let tip = STATE.with_borrow_mut(|s| {
         if !s.active || s.style_menu_open || !s.color_dialog.is_null() {
@@ -470,7 +507,7 @@ pub(super) unsafe fn check_modal_draft(input: HWND, dialog: HWND) {
                     );
                     assert_eq!(cancel.wParam, IDCANCEL as usize);
                     assert!(STATE.with_borrow(|s| s.active));
-                    finish_color_dialog(input, false, Ok(None));
+                    finish_color_dialog(input, false, Ok(None), super::ink_windows::session());
                 } else {
                     let value = with_style_menu(|| {
                         assert_eq!(shape_menu::menu_key_filter(MSGF_MENU as i32, 0, arg), 1);
@@ -495,15 +532,7 @@ pub(super) unsafe fn check_modal_draft(input: HWND, dialog: HWND) {
         fs::remove_dir_all(root).unwrap();
     }
 }
-unsafe fn choose_shape_style(panel: HWND) {
-    // SAFETY: The panel and its children belong to this thread.
-    unsafe {
-        run_shape_style(panel, |style| {
-            shape_menu::choose(panel, GetDlgItem(panel, SHAPE_STYLE as i32), style)
-        });
-    }
-}
-
+#[cfg(test)]
 unsafe fn run_shape_style(
     panel: HWND,
     track: impl FnOnce(crate::core::ShapeStyle) -> io::Result<i32>,
@@ -531,16 +560,7 @@ unsafe fn run_shape_style(
     }
 }
 
-unsafe fn choose_palette(panel: HWND) {
-    // SAFETY: The panel and its children belong to this thread.
-    unsafe {
-        run_palette(
-            |selected| color_menu::choose(panel, GetDlgItem(panel, COLOR as i32), selected),
-            || choose_color(panel),
-        );
-    }
-}
-
+#[cfg(test)]
 unsafe fn run_palette(
     track: impl FnOnce(InkSelection) -> io::Result<Option<color_menu::Choice>>,
     open_custom: impl FnOnce(),
@@ -570,16 +590,23 @@ unsafe fn run_palette(
     }
 }
 
+#[cfg(test)]
 pub(super) unsafe fn measure_menu(panel: HWND, data: LPARAM) -> bool {
     // SAFETY: This only handles synchronous measurements while our style menu is live.
     STATE.with_borrow(|s| s.style_menu_open)
         && unsafe { color_menu::measure(data, GetDpiForWindow(panel)) }
 }
 
-unsafe fn choose_color(panel: HWND) {
+thread_local! {
+    static COLOR_AFFINITY_ERROR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Returns whether the caller should restore the palette focus immediately.
+pub(super) unsafe fn choose_color(panel: HWND) -> bool {
     // SAFETY: The modal API uses the custom color array only until it returns.
     // No model borrow crosses the modal message loop.
     unsafe {
+        let session = super::ink_windows::session();
         let [r, g, b] = STATE.with_borrow(|s| s.style.rgb);
         let mut colors = [0u32; 16];
         let mut dialog = CHOOSECOLORW {
@@ -598,11 +625,8 @@ unsafe fn choose_color(panel: HWND) {
             GetCurrentThreadId(),
         );
         if key_filter.is_null() {
-            eprintln!(
-                "Не удалось открыть выбор цвета: {}",
-                io::Error::last_os_error()
-            );
-            return;
+            super::show_rgb_notice(&io::Error::last_os_error(), session);
+            return false;
         }
         let input = STATE.with_borrow(|s| s.input);
         // The common dialog disables its owner, not the separate drawing veil.
@@ -610,16 +634,22 @@ unsafe fn choose_color(panel: HWND) {
         if restore_input {
             EnableWindow(input, 0);
         }
-        let chosen = read_color_dialog(&mut dialog);
+        COLOR_AFFINITY_ERROR.set(None);
+        let chosen = read_color_dialog(&mut dialog)
+            .map_err(|code| io::Error::other(format!("ChooseColorW (0x{code:04X})")));
+        let chosen = COLOR_AFFINITY_ERROR.take().map_or(chosen, |code| {
+            Err(io::Error::other(format!("ChooseColorW capture exclusion: {}", io::Error::from_raw_os_error(code))))
+        });
         UnhookWindowsHookEx(key_filter);
-        finish_color_dialog(input, restore_input, chosen);
+        finish_color_dialog(input, restore_input, chosen, session)
     }
 }
 unsafe fn finish_color_dialog(
     input: HWND,
     restore_input: bool,
-    chosen: Result<Option<[u8; 3]>, u32>,
-) {
+    chosen: io::Result<Option<[u8; 3]>>,
+    session: isize,
+) -> bool {
     unsafe {
         let close_overlay = STATE.with_borrow_mut(|s| {
             s.color_dialog = null_mut();
@@ -628,17 +658,25 @@ unsafe fn finish_color_dialog(
         if restore_input {
             EnableWindow(input, 1);
         }
-        if let Err(code) = chosen {
-            eprintln!("Ошибка диалога выбора цвета: ChooseColorW (0x{code:04X})");
-        }
         if finish_modal_escape() {
-            return;
+            return false;
         }
         if close_overlay {
             SendMessageW(input, super::CLOSE, 0, 0);
-        } else if let Ok(Some(rgb)) = chosen {
-            super::select_ink(InkSelection::Custom(rgb));
+            return false;
         }
+        if session != super::ink_windows::session() {
+            return false;
+        }
+        match chosen {
+            Ok(Some(rgb)) => super::select_ink(InkSelection::Custom(rgb)),
+            Ok(None) => {},
+            Err(error) => {
+                super::show_rgb_notice(&error, session);
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -700,19 +738,24 @@ unsafe extern "system" fn color_hook(hwnd: HWND, msg: u32, _: WPARAM, _: LPARAM)
         // picker if the OS does not let us exclude it from screenshots.
         unsafe {
             if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
-                ShowWindow(hwnd, SW_HIDE);
-                PostMessageW(hwnd, WM_COMMAND, IDABORT as usize, 0);
-                eprintln!("Не удалось исключить окно выбора цвета из захвата");
+                COLOR_AFFINITY_ERROR.set(Some(GetLastError() as i32));
+                if EndDialog(hwnd, 0) == 0 {
+                    ShowWindow(hwnd, SW_HIDE);
+                    PostMessageW(hwnd, WM_COMMAND, IDCANCEL as usize, 0);
+                }
+                return 1;
             }
         }
     }
     0
 }
 
+#[cfg(test)]
 pub(super) fn invalidate_color_samples(panel: HWND) {
     invalidate_samples(panel, &[COLOR, SHAPE_STYLE]);
 }
 
+#[cfg(test)]
 fn invalidate_samples(panel: HWND, ids: &[usize]) {
     if !panel.is_null() {
         // SAFETY: The panel and its child controls belong to the calling GUI thread.
@@ -1054,10 +1097,8 @@ pub(super) unsafe fn check_document_pick(input: HWND) -> io::Result<()> {
             {
                 let prior =
                     STATE.with_borrow(|s| format!("{:?}", s.drawing.marks().collect::<Vec<_>>()));
-                run_palette(
-                    |_| Ok(Some(color_menu::Choice::Pick)),
-                    || panic!("wrong command"),
-                );
+                // This addressed sampling probe does not acquire the foreground.
+                STATE.with_borrow_mut(|s| s.picking = true);
                 SendMessageW(input, WM_LBUTTONDOWN, 0, x as LPARAM);
                 SendMessageW(input, WM_LBUTTONUP, 0, x as LPARAM);
                 STATE.with_borrow_mut(|s| {
@@ -1083,10 +1124,8 @@ pub(super) unsafe fn check_document_pick(input: HWND) -> io::Result<()> {
                     format!("{:?}", s.drawing.marks().collect::<Vec<_>>()),
                 )
             });
-            run_palette(
-                |_| Ok(Some(color_menu::Choice::Pick)),
-                || panic!("wrong command"),
-            );
+            // This addressed sampling probe does not acquire the foreground.
+            STATE.with_borrow_mut(|s| s.picking = true);
             SendMessageW(input, WM_LBUTTONDOWN, 0, 3);
             assert!(super::PICK_FAILED.replace(false));
             assert_eq!(
@@ -1325,13 +1364,14 @@ pub(super) unsafe fn draw_button(data: LPARAM) -> bool {
         let Some(item) = (data as *const DRAWITEMSTRUCT).as_ref() else {
             return false;
         };
+        #[cfg(test)]
         if item.CtlType == ODT_MENU {
             let (open, light, panel) =
                 STATE.with_borrow(|s| (s.style_menu_open, s.light_apps, s.panel));
             return open && color_menu::draw(data, light, GetDpiForWindow(panel));
         }
         let id = item.CtlID as usize;
-        if !ROW.contains(&id) {
+        if !ROW.contains(&id) || (!cfg!(test) && matches!(id, COLOR | SHAPE_STYLE)) {
             return false;
         }
         let dc = item.hDC;

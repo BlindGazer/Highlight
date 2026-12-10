@@ -6,9 +6,6 @@ use windows_sys::Win32::{
     UI::{Controls::*, HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
 };
 
-// String commands retain their text in HMENU for accessibility. Their ids can
-// overlap between menus, so the caller chooses the table by the popup owner.
-const TRAY: &[(u32, &str)] = &[(1, "Настройки"), (2, "Выход")];
 const PANEL: &[(u32, &str)] = &[
     (1, "Контур: полупрозрачный пунктир"),
     (2, "Контур: сплошной"),
@@ -18,8 +15,8 @@ const PANEL: &[(u32, &str)] = &[
     (105, "Другой цвет…"),
     (106, "Пипетка: цвет документа"),
 ];
-fn label(id: u32, tray: bool) -> Option<&'static str> {
-    (if tray { TRAY } else { PANEL })
+fn label(id: u32) -> Option<&'static str> {
+    PANEL
         .iter()
         .find(|x| x.0 == id)
         .map(|x| x.1)
@@ -113,21 +110,21 @@ fn popup_brush_released_after_menu_for_each_controlled_palette() {
         panel_theme::test_palette(None);
     }
 }
-pub(super) unsafe fn measure(hwnd: HWND, data: LPARAM, tray: bool) -> bool {
+pub(super) unsafe fn measure(hwnd: HWND, data: LPARAM) -> bool {
     unsafe {
         let Some(row) = (data as *mut MEASUREITEMSTRUCT).as_mut() else {
             return false;
         };
-        if row.CtlType != ODT_MENU || label(row.itemID, tray).is_none() {
+        if row.CtlType != ODT_MENU || label(row.itemID).is_none() {
             return false;
         }
         let dpi = GetDpiForWindow(hwnd).max(96);
-        row.itemWidth = (if tray { 145 } else { 260 }) * dpi / 96;
+        row.itemWidth = 260 * dpi / 96;
         row.itemHeight = 32 * dpi / 96;
         true
     }
 }
-pub(super) unsafe fn draw(hwnd: HWND, data: LPARAM, tray: bool) -> bool {
+pub(super) unsafe fn draw(hwnd: HWND, data: LPARAM) -> bool {
     unsafe {
         let Some(row) = (data as *const DRAWITEMSTRUCT).as_ref() else {
             return false;
@@ -135,7 +132,7 @@ pub(super) unsafe fn draw(hwnd: HWND, data: LPARAM, tray: bool) -> bool {
         if row.CtlType != ODT_MENU {
             return false;
         }
-        let Some(title) = label(row.itemID, tray) else {
+        let Some(title) = label(row.itemID) else {
             return false;
         };
         let colors = panel_theme::current();
@@ -158,7 +155,7 @@ pub(super) unsafe fn draw(hwnd: HWND, data: LPARAM, tray: bool) -> bool {
         FillRect(dc, &r, GetStockObject(DC_BRUSH) as HBRUSH);
         SetTextColor(dc, colors.text);
         SetBkMode(dc, TRANSPARENT as i32);
-        if !tray && (1..=5).contains(&row.itemID) {
+        if (1..=5).contains(&row.itemID) {
             let x = r.left + scale(27);
             let y = (r.top + r.bottom) / 2;
             SelectObject(dc, GetStockObject(DC_PEN));
@@ -185,12 +182,6 @@ pub(super) unsafe fn draw(hwnd: HWND, data: LPARAM, tray: bool) -> bool {
                 }
             }
             text.left += scale(54);
-        } else if tray {
-            let mut icon = r;
-            icon.left += scale(10);
-            let glyph = if row.itemID == 1 { 0x2699 } else { 0x23fb };
-            DrawTextW(dc, &glyph, 1, &mut icon, DT_VCENTER | DT_SINGLELINE);
-            text.left += scale(36);
         } else {
             text.left += scale(26);
         }

@@ -15,6 +15,7 @@ use std::{
 const REPARSE: u32 = 0x400;
 const NO_FOLLOW: u32 = 0x00200000;
 const DIRECTORY: u32 = 0x02000000;
+const LIST_DIRECTORY: u32 = 0x0001;
 const DELETE: u32 = 0x10000;
 const NOT_FOUND: io::ErrorKind = io::ErrorKind::NotFound;
 
@@ -40,6 +41,10 @@ fn invalid(msg: &str) -> io::Error {
 // Front-walk absolute local paths; keep each directory open without delete sharing.
 // Reject alternate streams, device/verbatim paths, and reparse points at every level.
 fn pin(path: &Path, create: bool) -> io::Result<Vec<File>> {
+    pin_with_leaf_access(path, create, 0)
+}
+
+fn pin_with_leaf_access(path: &Path, create: bool, leaf_access: u32) -> io::Result<Vec<File>> {
     if !path.is_absolute()
         || !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
     {
@@ -47,7 +52,8 @@ fn pin(path: &Path, create: bool) -> io::Result<Vec<File>> {
     }
     let mut handles = vec![];
     let mut prefix = PathBuf::new();
-    for part in path.components() {
+    let mut components = path.components().peekable();
+    while let Some(part) = components.next() {
         prefix.push(part.as_os_str());
         match part {
             Component::Prefix(_) => continue,
@@ -57,9 +63,15 @@ fn pin(path: &Path, create: bool) -> io::Result<Vec<File>> {
                     && !name.to_string_lossy().ends_with(['.', ' ']) => {}
             _ => return Err(invalid("Неоднозначный путь к папке")),
         }
+        let access = 0x80
+            | if components.peek().is_none() {
+                leaf_access
+            } else {
+                0
+            };
         let open = || {
             OpenOptions::new()
-                .access_mode(0x80)
+                .access_mode(access)
                 .share_mode(3)
                 .custom_flags(DIRECTORY | NO_FOLLOW)
                 .open(&prefix)
@@ -252,6 +264,22 @@ pub(super) fn save(
     })
 }
 
+pub(super) fn pin_destination(
+    state_dir: &Path,
+    folder: &Path,
+) -> io::Result<(Vec<File>, Vec<File>)> {
+    let state = pin(state_dir, true)?;
+    let dir = pin(folder, false)?;
+    let id = object_id(state.last().unwrap(), true)?;
+    if dir.iter().any(|h| object_id(h, false).ok() == Some(id)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Каталог состояния нельзя использовать для снимков",
+        ));
+    }
+    Ok((state, dir))
+}
+
 fn save_with_receipt(
     state_dir: &Path,
     folder: &Path,
@@ -260,16 +288,8 @@ fn save_with_receipt(
     pixels: &[u32],
     write_receipt: impl Fn(&mut File, &[u8]) -> io::Result<()>,
 ) -> io::Result<PathBuf> {
-    let _state = pin(state_dir, true)?;
-    let dir = pin(folder, false)?;
+    let (_state, dir) = pin_destination(state_dir, folder)?;
     let folder_id = object_id(dir.last().unwrap(), true)?;
-    let state_id = object_id(_state.last().unwrap(), true)?;
-    if dir
-        .iter()
-        .any(|h| object_id(h, false).ok() == Some(state_id))
-    {
-        return Err(invalid("Каталог состояния нельзя использовать для снимков"));
-    }
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -297,7 +317,10 @@ fn save_with_receipt(
             Ok(())
         })();
         if let Err(e) = result {
-            dispose(&file)?;
+            if let Err(cleanup) = dispose(&file) {
+                eprintln!("Не удалось убрать незавершённый черновик: {cleanup}");
+                return Err(e);
+            }
             if e.kind() == io::ErrorKind::AlreadyExists {
                 continue;
             }
@@ -310,13 +333,78 @@ fn save_with_receipt(
         "Нет свободного имени черновика",
     ))
 }
-fn visit(state_dir: &Path, folder: &Path, delete: bool) -> io::Result<Vec<PathBuf>> {
+pub(super) struct GalleryEntry {
+    pub(super) path: PathBuf,
+    pub(super) thumbnail_bmp: Vec<u8>,
+}
+
+// save() writes top-down, uncompressed BGRX. Sample only the required pixels;
+// neither a source-sized bitmap nor a source-sized scanline is allocated.
+fn thumbnail(mut file: impl io::Read + io::Seek, len: u64) -> io::Result<Vec<u8>> {
+    use std::io::{BufReader, Read};
+    file.rewind()?;
+    let mut header = [0u8; 54];
+    file.read_exact(&mut header)?;
+    let field = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
+    let w = field(18);
+    let h = (field(22) as i32).checked_neg().unwrap_or(0);
+    if &header[..2] != b"BM"
+        || field(10) != 54
+        || field(14) != 40
+        || field(26) != 0x0020_0001
+        || field(30) != 0
+        || w == 0
+        || w > i32::MAX as u32
+        || h <= 0
+        || 54 + u64::from(w) * h as u64 * 4 != len
+    {
+        return Err(invalid("Неподдерживаемый формат черновика"));
+    }
+    let (w, h) = (u64::from(w), h as u64);
+    let longest = w.max(h);
+    let scale = |n: u64| (n * longest.min(160) / longest).max(1);
+    let (tw, th) = (scale(w), scale(h));
+    let bytes = (tw * th * 4) as u32;
+    for (at, v) in [
+        (2, bytes + 54),
+        (18, tw as u32),
+        (22, (-(th as i32)) as u32),
+        (34, bytes),
+    ] {
+        header[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    let mut out = Vec::with_capacity(54 + bytes as usize);
+    out.extend_from_slice(&header);
+    let mut src = BufReader::new(file);
+    let mut next = 0;
+    for y in 0..th {
+        for x in 0..tw {
+            let offset = ((y * h / th) * w + x * w / tw) * 4;
+            src.seek_relative((offset - next) as i64)?;
+            let mut pixel = [0; 4];
+            src.read_exact(&mut pixel)?;
+            pixel[3] = 255;
+            out.extend_from_slice(&pixel);
+            next = offset + 4;
+        }
+    }
+    Ok(out)
+}
+
+fn visit<T>(
+    state_dir: &Path,
+    folder: &Path,
+    delete: bool,
+    mut inspect: impl FnMut(File, File) -> io::Result<T>,
+) -> io::Result<Vec<(PathBuf, T)>> {
     use std::io::Read;
+    // A missing receipt store means zero owned drafts only if the selected folder
+    // can actually be opened; otherwise settings must show the folder error.
+    let dir = pin_with_leaf_access(folder, false, LIST_DIRECTORY)?;
     let _state = match pin(state_dir, false) {
         Err(e) if e.kind() == NOT_FOUND => return Ok(vec![]),
         r => r?,
     };
-    let dir = pin(folder, false)?;
     let folder_id = match object_id(dir.last().unwrap(), false) {
         Err(e)
             if e.raw_os_error() == Some(2)
@@ -392,26 +480,98 @@ fn visit(state_dir: &Path, folder: &Path, delete: bool) -> io::Result<Vec<PathBu
         if digest(&file)?.as_bytes() != &record[88..] {
             continue;
         }
-        if delete {
-            dispose(&file)?;
-            drop(file);
-            dispose(&receipt)?;
-        }
-        found.push(image);
+        found.push((image, inspect(file, receipt)?));
     }
-    found.sort();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(found)
 }
 pub(super) fn list(state_dir: &Path, folder: &Path) -> io::Result<Vec<PathBuf>> {
-    visit(state_dir, folder, false)
+    Ok(visit(state_dir, folder, false, |_, _| Ok(()))?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect())
 }
+
+pub(super) fn gallery(state_dir: &Path, folder: &Path) -> io::Result<Vec<GalleryEntry>> {
+    Ok(visit(state_dir, folder, false, |file, _| {
+        thumbnail(&file, file.metadata()?.len())
+    })?
+    .into_iter()
+    .map(|(path, thumbnail_bmp)| GalleryEntry {
+        path,
+        thumbnail_bmp,
+    })
+    .collect())
+}
+
+pub(super) fn clear_selected(
+    state_dir: &Path,
+    folder: &Path,
+    expected: &[PathBuf],
+) -> io::Result<usize> {
+    let entries = visit(state_dir, folder, true, |file, receipt| Ok((file, receipt)))?;
+    let mut expected: Vec<_> = expected.iter().collect();
+    expected.sort();
+    if !entries.iter().map(|e| &e.0).eq(expected) {
+        return Err(invalid("Список черновиков изменился"));
+    }
+    let n = entries.len();
+    for (_, (file, receipt)) in entries {
+        dispose(&file)?;
+        drop(file);
+        dispose(&receipt)?;
+    }
+    Ok(n)
+}
+
 pub(super) fn clear_confirmed(state_dir: &Path, folder: &Path) -> io::Result<usize> {
-    Ok(visit(state_dir, folder, true)?.len())
+    clear_selected(state_dir, folder, &list(state_dir, folder)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn thumbnail_scales_real_pixels_without_files() {
+        let mut bmp = vec![0u8; 54 + 320 * 2 * 4];
+        bmp[..2].copy_from_slice(b"BM");
+        for (offset, value) in [
+            (10, 54i32),
+            (14, 40),
+            (18, 320),
+            (22, -2),
+            (26, 0x0020_0001),
+        ] {
+            bmp[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (i, pixel) in bmp[54..].chunks_exact_mut(4).enumerate() {
+            pixel.copy_from_slice(&[i as u8, 27, 81, 0]);
+        }
+        let decode = |data: &[u8]| thumbnail(io::Cursor::new(data), data.len() as u64);
+        let small = decode(&bmp).unwrap();
+        assert_eq!(&small[18..22], &160i32.to_le_bytes());
+        assert_eq!(&small[22..26], &(-1i32).to_le_bytes());
+        assert_eq!(small.len(), 54 + 160 * 4);
+        for (i, pixel) in small[54..].chunks_exact(4).enumerate() {
+            assert_eq!(pixel, &[(2 * i) as u8, 27, 81, 255]);
+        }
+        assert!(decode(&bmp[..bmp.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn destination_rejects_state_and_descendants() {
+        // Existing build directories only; do not create test files or touch user settings.
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let state = target.join("local-preview");
+        for path in [&state, &state.join("current")] {
+            assert_eq!(
+                pin_destination(&state, path).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert!(pin_destination(&state, &target.join("release")).is_ok());
+    }
+
     #[test]
     fn bmp_retry_restart_replacement_and_folder_boundaries() {
         let base = std::env::temp_dir().join(format!(
@@ -434,9 +594,12 @@ mod tests {
         let a = base.join("A");
         let b = base.join("B");
         let pixels = [0x112233, 0x445566, 0x778899, 0xaabbcc];
+        assert_eq!(list(&state, &a).unwrap_err().kind(), NOT_FOUND);
+        fs::create_dir(&b).unwrap();
+        assert!(list(&state, &b).unwrap().is_empty());
+        assert!(!state.exists());
         assert!(save(&state, &a, 2, 2, &pixels).is_err());
         fs::create_dir(&a).unwrap();
-        fs::create_dir(&b).unwrap();
         assert!(list(&state, &a).unwrap().is_empty());
         assert!(save(&state, &a, 3, 2, &pixels).is_err());
         assert_eq!(fs::read_dir(&a).unwrap().count(), 0);
@@ -468,6 +631,31 @@ mod tests {
                 0x33, 0x22, 0x11, 0, 0x66, 0x55, 0x44, 0, 0x99, 0x88, 0x77, 0, 0xcc, 0xbb, 0xaa, 0
             ]
         );
+        let entries = gallery(&state, &a).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].path, one);
+        assert_eq!(entries[1].path, two);
+        for (sample, source) in entries[0].thumbnail_bmp[54..]
+            .chunks_exact(4)
+            .zip(bytes[54..].chunks_exact(4))
+        {
+            assert_eq!(&sample[..3], &source[..3]);
+            assert_eq!(sample[3], 255);
+        }
+        assert_eq!(entries[0].thumbnail_bmp.len(), bytes.len());
+        assert!(clear_selected(&state, &a, std::slice::from_ref(&one)).is_err());
+        let wide = save(&state, &b, 320, 8, &vec![0xff00; 320 * 8]).unwrap();
+        let thumbs = gallery(&state, &b).unwrap();
+        let thumb = &thumbs
+            .iter()
+            .find(|e| e.path == wide)
+            .unwrap()
+            .thumbnail_bmp;
+        assert_eq!(&thumb[18..22], &160u32.to_le_bytes());
+        assert_eq!(&thumb[22..26], &(-4i32).to_le_bytes());
+        assert_eq!(thumb.len(), 54 + 160 * 4 * 4);
+        assert_eq!(&thumb[54..58], &[0, 255, 0, 255]);
+        fs::remove_file(wide).unwrap();
         assert_eq!(list(&state, &a).unwrap().len(), 2);
         assert_eq!(list(&state, &b).unwrap(), vec![other.clone()]);
         // Cancel is a UI decision: no clear_confirmed call. Listing changes nothing.

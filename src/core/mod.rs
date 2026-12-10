@@ -77,7 +77,7 @@ pub enum Tool {
     Outline(Outline),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Geometry {
     Stroke(Vec<Point>),
     Outline {
@@ -130,7 +130,7 @@ fn square_corner(anchor: Point, pointer: Point) -> Point {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mark {
     pub style: Style,
     pub geometry: Geometry,
