@@ -156,6 +156,11 @@ pub struct Drawing {
 }
 
 impl Drawing {
+    #[cfg(test)]
+    pub(crate) fn history_counts(&self) -> (usize, usize, bool) {
+        (self.finished.len(), self.undone.len(), self.active.is_some())
+    }
+
     pub fn begin(&mut self, owner: Button, tool: Tool, style: Style, point: Point) -> bool {
         if self.active.is_some() {
             return false;

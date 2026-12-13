@@ -219,7 +219,7 @@ fn new_file(path: &Path) -> io::Result<File> {
         .custom_flags(NO_FOLLOW)
         .open(path)
 }
-fn bmp(f: &mut File, width: u32, height: u32, pixels: &[u32]) -> io::Result<()> {
+pub(super) fn bmp(f: &mut impl Write, width: u32, height: u32, pixels: &[u32]) -> io::Result<()> {
     let size = width
         .checked_mul(height)
         .and_then(|p| p.checked_mul(4))
@@ -340,7 +340,12 @@ pub(super) struct GalleryEntry {
 
 // save() writes top-down, uncompressed BGRX. Sample only the required pixels;
 // neither a source-sized bitmap nor a source-sized scanline is allocated.
-fn thumbnail(mut file: impl io::Read + io::Seek, len: u64) -> io::Result<Vec<u8>> {
+pub(super) fn thumbnail(
+    mut file: impl io::Read + io::Seek,
+    len: u64,
+    target: [u32; 2],
+    budget: usize,
+) -> io::Result<Vec<u8>> {
     use std::io::{BufReader, Read};
     file.rewind()?;
     let mut header = [0u8; 54];
@@ -361,9 +366,16 @@ fn thumbnail(mut file: impl io::Read + io::Seek, len: u64) -> io::Result<Vec<u8>
         return Err(invalid("Неподдерживаемый формат черновика"));
     }
     let (w, h) = (u64::from(w), h as u64);
-    let longest = w.max(h);
-    let scale = |n: u64| (n * longest.min(160) / longest).max(1);
-    let (tw, th) = (scale(w), scale(h));
+    let scale = (target[0].max(1) as f64 / w as f64)
+        .min(target[1].max(1) as f64 / h as f64)
+        .min(1.);
+    let (tw, th) = (
+        (w as f64 * scale).round().max(1.) as u64,
+        (h as f64 * scale).round().max(1.) as u64,
+    );
+    if tw * th > (budget.saturating_sub(54) / 4) as u64 || budget < 58 {
+        return Err(io::Error::other("Превышен лимит памяти галереи"));
+    }
     let bytes = (tw * th * 4) as u32;
     for (at, v) in [
         (2, bytes + 54),
@@ -376,16 +388,28 @@ fn thumbnail(mut file: impl io::Read + io::Seek, len: u64) -> io::Result<Vec<u8>
     let mut out = Vec::with_capacity(54 + bytes as usize);
     out.extend_from_slice(&header);
     let mut src = BufReader::new(file);
-    let mut next = 0;
+    // Box-average source coverage rather than dropping fine strokes between samples.
+    let mut sums = vec![[0u64; 3]; tw as usize];
     for y in 0..th {
-        for x in 0..tw {
-            let offset = ((y * h / th) * w + x * w / tw) * 4;
-            src.seek_relative((offset - next) as i64)?;
-            let mut pixel = [0; 4];
-            src.read_exact(&mut pixel)?;
-            pixel[3] = 255;
-            out.extend_from_slice(&pixel);
-            next = offset + 4;
+        let rows = (y + 1) * h / th - y * h / th;
+        sums.fill([0; 3]);
+        for _ in 0..rows {
+            for (x, sum) in sums.iter_mut().enumerate() {
+                let x = x as u64;
+                for _ in x * w / tw..(x + 1) * w / tw {
+                    let mut pixel = [0; 4];
+                    src.read_exact(&mut pixel)?;
+                    for c in 0..3 {
+                        sum[c] += u64::from(pixel[c]);
+                    }
+                }
+            }
+        }
+        for (x, sum) in sums.iter().enumerate() {
+            let x = x as u64;
+            let n = rows * ((x + 1) * w / tw - x * w / tw);
+            out.extend(sum.map(|v| (v / n) as u8));
+            out.push(255);
         }
     }
     Ok(out)
@@ -492,9 +516,16 @@ pub(super) fn list(state_dir: &Path, folder: &Path) -> io::Result<Vec<PathBuf>> 
         .collect())
 }
 
-pub(super) fn gallery(state_dir: &Path, folder: &Path) -> io::Result<Vec<GalleryEntry>> {
+pub(super) fn gallery(
+    state_dir: &Path,
+    folder: &Path,
+    target: [u32; 2],
+) -> io::Result<Vec<GalleryEntry>> {
+    let mut remaining = 128 * 1024 * 1024;
     Ok(visit(state_dir, folder, false, |file, _| {
-        thumbnail(&file, file.metadata()?.len())
+        let image = thumbnail(&file, file.metadata()?.len(), target, remaining)?;
+        remaining -= image.len();
+        Ok(image)
     })?
     .into_iter()
     .map(|(path, thumbnail_bmp)| GalleryEntry {
@@ -532,6 +563,48 @@ pub(super) fn clear_confirmed(state_dir: &Path, folder: &Path) -> io::Result<usi
 mod tests {
     use super::*;
     #[test]
+    fn thumbnail_dpi_resize_resolves_fine_strokes_and_hi() {
+        use crate::ui::settings::preview_pixels;
+        // 1024 DIP: three tiles of 324 2/3 DIP incl. borders. At 150% use 472x266.
+        let normal = preview_pixels(516., 1.);
+        let large = preview_pixels(1024., 1.5);
+        assert_eq!(large, [472, 266]);
+        let (w, h) = (944usize, 532usize);
+        let mut bmp = vec![0; 54 + w * h * 4];
+        bmp[..2].copy_from_slice(b"BM");
+        for (at, v) in [
+            (10, 54i32),
+            (14, 40),
+            (18, w as i32),
+            (22, -(h as i32)),
+            (26, 0x0020_0001),
+        ] {
+            bmp[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let ink = |x: usize, y: usize| {
+            (y < 10 && x % 2 == 0)
+                || ((20..27).contains(&y)
+                    && (matches!(x, 20 | 24 | 28) || (y == 23 && (20..25).contains(&x))))
+        };
+        for (i, p) in bmp[54..].chunks_exact_mut(4).enumerate() {
+            p.fill(if ink(i % w / 2, i / w / 2) { 0 } else { 255 });
+        }
+        let render =
+            |target, budget| thumbnail(io::Cursor::new(&bmp), bmp.len() as u64, target, budget);
+        let small = render(normal, 1 << 20).unwrap();
+        let actual = render(large, 1 << 20).unwrap();
+        assert_eq!(actual.len(), 54 + 472 * 266 * 4);
+        for (i, p) in actual[54..].chunks_exact(4).enumerate() {
+            assert_eq!(p[0], if ink(i % 472, i / 472) { 0 } else { 255 });
+        }
+        assert!(small[54..].chunks_exact(4).any(|p| p[0] > 0 && p[0] < 255));
+        assert_eq!(render(normal, 1 << 20).unwrap(), small);
+        // Simulate a gallery whose earlier entries already consumed the rest.
+        for spare in [0, 1] { assert_eq!(render(large, actual.len()+spare).unwrap(), actual); }
+        assert!(render(large, actual.len() - 1).is_err());
+    }
+
+    #[test]
     fn thumbnail_scales_real_pixels_without_files() {
         let mut bmp = vec![0u8; 54 + 320 * 2 * 4];
         bmp[..2].copy_from_slice(b"BM");
@@ -547,49 +620,75 @@ mod tests {
         for (i, pixel) in bmp[54..].chunks_exact_mut(4).enumerate() {
             pixel.copy_from_slice(&[i as u8, 27, 81, 0]);
         }
-        let decode = |data: &[u8]| thumbnail(io::Cursor::new(data), data.len() as u64);
+        let decode =
+            |data: &[u8]| thumbnail(io::Cursor::new(data), data.len() as u64, [160, 90], 1 << 20);
         let small = decode(&bmp).unwrap();
         assert_eq!(&small[18..22], &160i32.to_le_bytes());
         assert_eq!(&small[22..26], &(-1i32).to_le_bytes());
         assert_eq!(small.len(), 54 + 160 * 4);
         for (i, pixel) in small[54..].chunks_exact(4).enumerate() {
-            assert_eq!(pixel, &[(2 * i) as u8, 27, 81, 255]);
+            let first = (2 * i) as u8;
+            let second = first.wrapping_add(64);
+            assert_eq!(
+                pixel,
+                &[
+                    ((u16::from(first) + u16::from(second) + 1) / 2) as u8,
+                    27,
+                    81,
+                    255
+                ]
+            );
         }
         assert!(decode(&bmp[..bmp.len() - 1]).is_err());
     }
 
+    struct TestRoot(PathBuf);
+
+    impl TestRoot {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "highlight-drafts-test-{label}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
     #[test]
     fn destination_rejects_state_and_descendants() {
-        // Existing build directories only; do not create test files or touch user settings.
-        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
-        let state = target.join("local-preview");
-        for path in [&state, &state.join("current")] {
+        let root = TestRoot::new("destination");
+        let state = root.0.join("state");
+        let child = state.join("child");
+        let sibling = root.0.join("drafts");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir(&sibling).unwrap();
+
+        for path in [&state, &child] {
             assert_eq!(
                 pin_destination(&state, path).unwrap_err().kind(),
-                io::ErrorKind::InvalidInput
+                io::ErrorKind::InvalidInput,
+                "{}",
+                path.display()
             );
         }
-        assert!(pin_destination(&state, &target.join("release")).is_ok());
+        pin_destination(&state, &sibling).unwrap();
     }
 
     #[test]
     fn bmp_retry_restart_replacement_and_folder_boundaries() {
-        let base = std::env::temp_dir().join(format!(
-            "highlight-drafts-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&base).unwrap();
-        struct Temp(PathBuf);
-        impl Drop for Temp {
-            fn drop(&mut self) {
-                fs::remove_dir_all(&self.0).unwrap();
-            }
-        }
-        let _cleanup = Temp(base.clone());
+        let root = TestRoot::new("bmp");
+        let base = &root.0;
         let state = base.join("state");
         let a = base.join("A");
         let b = base.join("B");
@@ -631,7 +730,7 @@ mod tests {
                 0x33, 0x22, 0x11, 0, 0x66, 0x55, 0x44, 0, 0x99, 0x88, 0x77, 0, 0xcc, 0xbb, 0xaa, 0
             ]
         );
-        let entries = gallery(&state, &a).unwrap();
+        let entries = gallery(&state, &a, [160, 90]).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].path, one);
         assert_eq!(entries[1].path, two);
@@ -645,7 +744,7 @@ mod tests {
         assert_eq!(entries[0].thumbnail_bmp.len(), bytes.len());
         assert!(clear_selected(&state, &a, std::slice::from_ref(&one)).is_err());
         let wide = save(&state, &b, 320, 8, &vec![0xff00; 320 * 8]).unwrap();
-        let thumbs = gallery(&state, &b).unwrap();
+        let thumbs = gallery(&state, &b, [160, 90]).unwrap();
         let thumb = &thumbs
             .iter()
             .find(|e| e.path == wide)

@@ -41,7 +41,7 @@ def manifest():
     (ROOT / 'manifest.json').write_text(json.dumps(record), encoding='utf-8')
 
 
-def qualified(blob, commit, archive_digest):
+def candidate_files(blob, commit, archive_digest):
     require('sha256:' + digest(blob) == archive_digest, 'Artifact digest mismatch')
     with zipfile.ZipFile(io.BytesIO(blob)) as archive:
         entries = [entry for entry in archive.infolist() if not entry.is_dir()]
@@ -178,7 +178,37 @@ def cargo_version(sha):
     return value
 
 
-def reconcile(event, repo):
+def load_candidate(api, run, expected_digest=None):
+    name = f"candidate-{int(run['run_attempt'])}"
+    rows = api.api(f"actions/runs/{int(run['id'])}/artifacts?name={name}")['artifacts']
+    require(len(rows) == 1 and not rows[0]['expired'], 'Missing unique build candidate')
+    artifact = rows[0]
+    if expected_digest is not None:
+        require(expected_digest and artifact['digest'] == expected_digest, 'Not the tested installer archive')
+    record, files = candidate_files(api.raw(f"actions/artifacts/{int(artifact['id'])}/zip"),
+                                    run['head_sha'], artifact['digest'])
+    return record, files, artifact['digest']
+
+
+def prepare_installer(repo, run_id, commit):
+    api = GitHub(repo)
+    run = api.api(f'actions/runs/{int(run_id)}')
+    require(run['path'] == '.github/workflows/windows-exe.yml' and run['conclusion'] == 'success'
+            and run['event'] in ('pull_request', 'push') and run['head_repository']['full_name'] == repo
+            and SHA.fullmatch(commit) and run['head_sha'] == commit, 'Unexpected installer build')
+    record, files, archive_digest = load_candidate(api, run)
+    # Never extract arbitrary ZIP paths or run scripts from the artifact.
+    package = ROOT / FILES[1]
+    package.parent.mkdir(parents=True, exist_ok=True)
+    with package.open('xb') as stream:
+        stream.write(files[package.name])
+    with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+        print('archive=' + archive_digest, file=output)
+        print('app=' + record['hashes'][FILES[0]], file=output)
+        print('setup=' + record['hashes'][FILES[1]], file=output)
+
+
+def reconcile(event, repo, tested_digest=''):
     api = GitHub(repo)
     if 'workflow_run' not in event:
         n = int(event['number'])
@@ -220,14 +250,13 @@ def reconcile(event, repo):
         # Checkout is main only. Fetch objects via a fixed numeric PR ref, never execute them.
         fetch(f'refs/pull/{n}/head')
         require(not git('diff', '--name-only', 'HEAD', commit, '--', '.github/workflows/windows-exe.yml',
+                        '.github/workflows/installer.yml', 'scripts/release/test-installer.ps1',
                         'packaging/build.ps1', 'tests/check_removal_routes.ps1', 'tests/probe_start_link.py',
                         'tests/probe_uninstall_ui.py', 'tests/check_windows_lifecycle.py', 'tests/probe_acceptance_windows.py',
                         'scripts/release/publish.py'), 'Qualification inputs differ from trusted main')
     version = cargo_version(commit)
-    rows = api.api(f"actions/runs/{int(run['id'])}/artifacts?name=qualified-{int(run['run_attempt'])}")['artifacts']
-    require(len(rows) == 1 and not rows[0]['expired'], 'Missing unique qualified artifact')
-    artifact = rows[0]
-    record, files = qualified(api.raw(f"actions/artifacts/{int(artifact['id'])}/zip"), commit, artifact['digest'])
+    require(tested_digest, 'Missing installer verification')
+    record, files, _ = load_candidate(api, run, tested_digest)
     if not n:
         before = record['before']
         require(before != '0' * 40, 'No previous main version to compare')
@@ -246,7 +275,10 @@ if __name__ == '__main__':
         release_notes(Path(NOTES).read_text(encoding='utf-8'))
     elif sys.argv[1:] == ['manifest']:
         manifest()
+    elif sys.argv[1:] == ['prepare-installer']:
+        prepare_installer(os.environ['GITHUB_REPOSITORY'], os.environ['BUILD_RUN_ID'], os.environ['BUILD_SHA'])
     elif sys.argv[1:] == ['reconcile']:
-        reconcile(json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text()), os.environ['GITHUB_REPOSITORY'])
+        reconcile(json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text()), os.environ['GITHUB_REPOSITORY'],
+                  os.getenv('TESTED_DIGEST', ''))
     else:
-        sys.exit('usage: publish.py manifest|reconcile')
+        sys.exit('usage: publish.py check-notes|manifest|prepare-installer|reconcile')

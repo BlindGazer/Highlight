@@ -4,6 +4,7 @@ use super::{
     automation_geometry::{AutomationBounds, AutomationClientSize, automation_geometry},
     contrast::Contrast,
     settings::Language,
+    toolbar_layout::{RowCommand, ToolbarLayout},
 };
 use gpui::{
     Context, FocusHandle, MouseButton, Window, WindowAppearance, div, prelude::*, px, rgb, svg,
@@ -20,13 +21,26 @@ pub(crate) enum Button {
     Width,
     Dim,
     Camera,
+    More,
 }
 use Button::*;
 const ROW: [Button; 9] = [
     Pen, Marker, Rectangle, Ellipse, Shape, Palette, Width, Dim, Camera,
 ];
+const BUTTON_SIDE: i32 = 36;
+const GAP: i32 = 4;
+const PADDING: i32 = 4;
+const BORDER: i32 = 1;
+const DIVIDER_WIDTH: i32 = 1;
+const DIVIDER_MARGIN: i32 = 2;
+const ROW_ITEMS: i32 = ROW.len() as i32 + 2;
+pub(crate) const TOOLBAR_WIDTH: i32 = ROW.len() as i32 * BUTTON_SIDE
+    + 2 * (DIVIDER_WIDTH + 2 * DIVIDER_MARGIN)
+    + (ROW_ITEMS - 1) * GAP
+    + 2 * (PADDING + BORDER);
+pub(crate) const TOOLBAR_HEIGHT: i32 = BUTTON_SIDE + 2 * (PADDING + BORDER);
 impl Button {
-    fn spec(self, l: Language) -> (&'static str, &'static str) {
+    pub(crate) fn spec(self, l: Language) -> (&'static str, &'static str) {
         match self {
             Pen => (
                 "ic_fluent_pen_24_regular.svg",
@@ -60,6 +74,7 @@ impl Button {
                 "ic_fluent_brightness_high_24_regular.svg",
                 l.text("Затемнение", "Dimming"),
             ),
+            More => ("toolbar-more.svg", l.text("Ещё", "More")),
             Camera => (
                 "ic_fluent_camera_24_regular.svg",
                 l.text(
@@ -115,8 +130,11 @@ pub(crate) struct Toolbar {
     client_size: AutomationClientSize,
     publish: Box<dyn Fn(Vec<ToolbarItem>)>,
     dispatch: Box<dyn Fn(Action, InputSource)>,
-    focus: [FocusHandle; 9],
-    bounds: [AutomationBounds; 9],
+    pub(crate) hover_hint: Option<fn(Button, bool, &mut gpui::App)>,
+    pub(crate) keyboard_hint: Option<fn(Button, &mut gpui::App)>,
+    focus: [FocusHandle; 10],
+    bounds: [AutomationBounds; 10],
+    hidden_focus: Option<Button>,
 }
 impl Toolbar {
     pub(crate) fn new(
@@ -133,8 +151,11 @@ impl Toolbar {
             client_size,
             publish: Box::new(publish),
             dispatch: Box::new(dispatch),
+            hover_hint: None,
+            keyboard_hint: None,
             focus: std::array::from_fn(|_| cx.focus_handle()),
             bounds: Default::default(),
+            hidden_focus: None,
         }
     }
     pub(crate) fn set_state(&mut self, state: ToolbarState, cx: &mut Context<Self>) {
@@ -143,21 +164,49 @@ impl Toolbar {
             cx.notify();
         }
     }
-    pub(crate) fn focus_command(&self, b: Button, w: &mut Window) {
-        w.focus(&self.focus[b as usize]);
-        self.publish(w);
+    #[cfg(test)]
+    pub(crate) fn color_sample(&self) -> u32 {
+        match tool_face(Palette, self.state) {
+            ToolFace::Color(color) => color,
+            _ => unreachable!(),
+        }
     }
-    fn publish(&self, w: &Window) {
+
+    fn layout(&self, w: &Window) -> ToolbarLayout {
+        let scale = w.scale_factor();
+        let width = (f32::from(w.viewport_size().width) * scale).round() as i32;
+        let dpi = (96. * scale).round() as u32;
+        ToolbarLayout::for_width(width, dpi, self.state.tool)
+            .unwrap_or_else(|| ToolbarLayout::minimum(self.state.tool))
+    }
+
+    pub(crate) fn overflow(&self, w: &Window) -> Vec<Button> {
+        self.layout(w).overflow
+    }
+
+    pub(crate) fn focus_command(&mut self, b: Button, w: &mut Window) -> Button {
+        let layout = self.layout(w);
+        let target = if layout.buttons().any(|button| button == b) { b }
+            else if layout.overflow.contains(&b) { More }
+            else { self.state.tool };
+        self.hidden_focus = (target == More && b != More).then_some(b);
+        w.focus(&self.focus[target as usize]);
+        self.publish(w, &layout);
+        target
+    }
+    fn publish(&self, w: &Window, layout: &ToolbarLayout) {
         (self.publish)(
-            ROW.iter()
-                .enumerate()
-                .map(|(i, &button)| ToolbarItem {
+            layout.buttons()
+                .map(|button| {
+                    let i = button as usize;
+                    ToolbarItem {
                     button,
                     name: button.spec(self.language).1,
                     focused: self.focus[i].is_focused(w),
                     expanded: self.state.expanded == Some(button),
                     selected: self.state.tool == button,
                     bounds: self.bounds[i].clone(),
+                    }
                 })
                 .collect(),
         );
@@ -170,25 +219,86 @@ impl Toolbar {
         (self.dispatch)(a, source);
     }
 }
-struct Hint(&'static str, u32, u32);
-impl Render for Hint {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .rounded(px(4.))
-            .p(px(6.))
-            .bg(rgb(self.1))
-            .text_color(rgb(self.2))
-            .child(self.0)
+pub(crate) struct Hint(pub(crate) &'static str);
+impl Hint {
+    const FONT: &'static str = "Segoe UI";
+    const FONT_SIZE: f32 = 12.;
+    const LINE_HEIGHT: f32 = 16.;
+    const PAD_X: f32 = 10.;
+    const PAD_Y: f32 = 6.;
+
+    pub(crate) fn size(&self, window: &Window) -> (i32, i32) {
+        let run = gpui::TextRun {
+            len: self.0.len(), font: gpui::font(Self::FONT), color: rgb(0).into(),
+            background_color: None, underline: None, strikethrough: None,
+        };
+        let line = window.text_system().shape_line(self.0.into(), px(Self::FONT_SIZE), &[run], None);
+        ((f32::from(line.width).ceil() + 2. * (Self::PAD_X + 1.)) as i32,
+            (Self::LINE_HEIGHT + 2. * (Self::PAD_Y + 1.)) as i32)
     }
 }
+impl Render for Hint {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = matches!(w.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+        let (surface, text, edge) = cx.try_global::<Contrast>().map(|c| (c.surface, c.text, c.text)).unwrap_or(if dark { (0x2b2b2b, 0xf5f5f5, 0x494949) } else { (0xffffff, 0x1b1b1b, 0xdbdbdb) });
+        div().size_full().flex().items_center().justify_center().border_1().border_color(rgb(edge))
+            .rounded(px(5.)).px(px(Self::PAD_X)).py(px(Self::PAD_Y)).font_family(Self::FONT)
+            .text_size(px(Self::FONT_SIZE)).line_height(px(Self::LINE_HEIGHT)).whitespace_nowrap()
+            .bg(rgb(surface)).text_color(rgb(text)).child(self.0)
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+enum ToolFace {
+    Icon,
+    Color(u32),
+    Stroke(u8),
+}
+
+fn tool_face(button: Button, state: ToolbarState) -> ToolFace {
+    match button {
+        Palette => ToolFace::Color(state.color),
+        Width => ToolFace::Stroke(state.width),
+        _ => ToolFace::Icon,
+    }
+}
+
+fn selection_underline(button: Button, selected: bool) -> Option<u8> {
+    (selected && matches!(button, Pen | Marker | Rectangle | Ellipse)).then_some(2)
+}
+
+fn icon_color(button: Button, marked: bool, text: u32, accent: u32, high_contrast: bool) -> u32 {
+    if marked || (button == Camera && !high_contrast) { accent } else { text }
+}
+
+fn focus_border_color(dark: bool, contrast: Option<Contrast>) -> u32 {
+    contrast.map_or(if dark { 0xffffff } else { 0x111111 }, |colors| colors.text)
+}
+
+fn hover_border_color(focused: bool, marked: bool, high_contrast: bool, text: u32) -> Option<u32> {
+    // GPUI refines hover after focus. Do not paint over the focus ring.
+    (!focused && (marked || high_contrast)).then_some(text)
+}
+
 impl Render for Toolbar {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.publish(w);
+        let layout = self.layout(w);
+        if let Some(focused) = ROW.into_iter().chain([More]).find(|b| self.focus[*b as usize].is_focused(w)) {
+            let target = if focused == More {
+                self.hidden_focus.filter(|b| layout.buttons().any(|visible| visible == *b))
+                    .or_else(|| (!layout.buttons().any(|b| b == More)).then_some(Shape))
+            } else {
+                (!layout.buttons().any(|b| b == focused)).then_some(focused)
+            };
+            if let Some(target) = target { self.focus_command(target, w); }
+        }
+        self.publish(w, &layout);
+        let button_side = layout.button_side;
         let dark = matches!(
             w.appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark
         );
         let hc = cx.try_global::<Contrast>().copied();
+        let focus_border = focus_border_color(dark, hc);
         let [surface, text, edge, hover, pressed, picked, accent] = if dark {
             [
                 0x2b2b2b, 0xf5f5f5, 0x494949, 0x3b3b3b, 0x454545, 0x163a56, 0x79bcff,
@@ -207,7 +317,8 @@ impl Render for Toolbar {
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(4.))
+            .gap(px(GAP as f32))
+            .p(px(PADDING as f32))
             .size_full()
             .rounded(px(8.))
             .border_1()
@@ -218,10 +329,11 @@ impl Render for Toolbar {
                 if m.control || m.alt || m.platform {
                     return;
                 }
-                let Some(i) = v.focus.iter().position(|f| f.is_focused(w)) else {
+                let buttons: Vec<_> = v.layout(w).buttons().collect();
+                let Some(i) = buttons.iter().position(|b| v.focus[*b as usize].is_focused(w)) else {
                     return;
                 };
-                let b = ROW[i];
+                let b = buttons[i];
                 match e.keystroke.key.as_str() {
                     "f10" if m.shift && matches!(b, Rectangle | Ellipse) => {
                         v.invoke(Action::ShapeMenu(b), InputSource::Keyboard, cx)
@@ -229,7 +341,9 @@ impl Render for Toolbar {
                     "tab" | "left" | "right" => {
                         let back =
                             e.keystroke.key == "left" || (e.keystroke.key == "tab" && m.shift);
-                        v.focus_command(ROW[(i + if back { 8 } else { 1 }) % 9], w);
+                        let target = buttons[(i + if back { buttons.len() - 1 } else { 1 }) % buttons.len()];
+                        v.focus_command(target, w);
+                        if let Some(hint) = v.keyboard_hint { hint(target, cx); }
                         cx.notify();
                     }
                     _ if m.shift => return,
@@ -238,26 +352,38 @@ impl Render for Toolbar {
                             v.invoke(Action::Activate(b), InputSource::Keyboard, cx);
                         }
                     }
-                    "escape" => v.invoke(Action::Dismiss, InputSource::Keyboard, cx),
+                    "escape" => {
+                        if !e.is_held { v.invoke(Action::Dismiss, InputSource::Keyboard, cx); }
+                    }
                     "f6" => v.invoke(Action::Canvas, InputSource::Keyboard, cx),
                     _ => return,
                 };
                 w.prevent_default();
                 cx.stop_propagation();
             }));
-        for (i, b) in ROW.into_iter().enumerate() {
-            let (icon, name) = b.spec(self.language);
+        for command in layout.row {
+            let b = match command {
+                RowCommand::Tool(button) => button,
+                RowCommand::More => More,
+                RowCommand::Divider => {
+                    row = row.child(div().flex_none().mx(px(DIVIDER_MARGIN as f32))
+                        .w(px(DIVIDER_WIDTH as f32)).h(px(20.)).bg(rgb(edge)));
+                    continue;
+                }
+            };
+            let i = b as usize;
+            let (icon, _) = b.spec(self.language);
+            let hover_hint = self.hover_hint;
             let selected = self.state.tool == b;
             let expanded = self.state.expanded == Some(b);
-            let ink = if selected || expanded { accent } else { text };
-            if matches!(b, Shape | Camera) {
-                row = row.child(div().flex_none().w(px(1.)).h(px(24.)).bg(rgb(edge)));
-            }
+            let marked = selected || expanded;
+            let hover_border = hover_border_color(self.focus[i].is_focused(w), marked, hc.is_some(), text);
+            let ink = icon_color(b, marked, text, accent, hc.is_some());
             let mut button = div()
                 .id(("tool", i))
                 .relative()
                 .flex_none()
-                .size(px(36.))
+                .size(px(button_side as f32))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -271,10 +397,12 @@ impl Render for Toolbar {
                 }))
                 .track_focus(&self.focus[i])
                 .hover(move |s| {
-                    if hc.is_some() {
-                        s.border_color(rgb(text))
-                    } else {
+                    if let Some(color) = hover_border {
+                        s.border_color(rgb(color))
+                    } else if !marked && hc.is_none() {
                         s.bg(rgb(hover))
+                    } else {
+                        s
                     }
                 })
                 .active(move |s| {
@@ -284,14 +412,25 @@ impl Render for Toolbar {
                         s.bg(rgb(pressed))
                     }
                 })
-                .focus(move |s| s.border_color(rgb(text)))
+                .focus(move |s| s.border_color(rgb(focus_border)))
                 .child(automation_geometry(
                     self.bounds[i].clone(),
                     px(2.),
                     self.client_size,
                 ))
-                .child(svg().path(icon).size(px(24.)).text_color(rgb(ink)))
-                .tooltip(move |_, cx| cx.new(|_| Hint(name, surface, text)).into())
+                .child(div().size(px(24.)).flex().items_center().justify_center().child(
+                    match tool_face(b, self.state) {
+                        ToolFace::Icon => svg().path(icon).size(px(24.)).text_color(rgb(ink)).into_any_element(),
+                        ToolFace::Color(color) => div().size(px(20.)).rounded(px(4.))
+                            .border_1().border_color(rgb(if hc.is_some() { text } else if dark { 0xbababa } else { 0x515151 }))
+                            .bg(rgb(color)).into_any_element(),
+                        ToolFace::Stroke(width) => div().w(px(20.)).h(px(f32::from(width)))
+                            .rounded_full().bg(rgb(text)).into_any_element(),
+                    },
+                ))
+                .on_hover(move |over, _, cx| {
+                    if let Some(show) = hover_hint { show(b, *over, cx); }
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |v, _, w, _| {
@@ -315,20 +454,15 @@ impl Render for Toolbar {
                     }),
                 );
             }
-            if selected || matches!(b, Palette | Width) {
-                let color = if b == Palette { self.state.color } else { ink };
+            if let Some(height) = selection_underline(b, selected) {
                 button = button.child(
                     div()
                         .absolute()
                         .bottom_0()
                         .w(px(14.))
-                        .h(px(if b == Width {
-                            f32::from(self.state.width.clamp(1, 6))
-                        } else {
-                            3.
-                        }))
+                        .h(px(f32::from(height)))
                         .rounded(px(2.))
-                        .bg(rgb(color)),
+                        .bg(rgb(ink)),
                 );
             }
             if b == Dim && !self.state.dim_enabled {
@@ -352,6 +486,72 @@ mod capture_test;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn camera_uses_accent_without_being_selected_except_in_high_contrast() {
+        assert_eq!(icon_color(Camera, false, 0x1b1b1b, 0x005a9e, false), 0x005a9e);
+        assert_eq!(icon_color(Camera, false, 0xf5f5f5, 0x79bcff, false), 0x79bcff);
+        assert_eq!(icon_color(Camera, false, 0xffffff, 0x000000, true), 0xffffff);
+        assert_eq!(icon_color(Pen, false, 0xf5f5f5, 0x79bcff, false), 0xf5f5f5);
+    }
+
+    #[test]
+    fn focus_border_uses_approved_theme_tokens_or_system_text() {
+        assert_eq!(focus_border_color(false, None), 0x111111);
+        assert_eq!(focus_border_color(true, None), 0xffffff);
+        let contrast = Contrast {
+            surface: 0x000000,
+            text: 0xffff00,
+            selection: 0x204080,
+            selection_text: 0x000000,
+            disabled: 0x808080,
+        };
+        for dark in [false, true] {
+            assert_eq!(focus_border_color(dark, Some(contrast)), contrast.text);
+        }
+    }
+
+    #[test]
+    fn hover_does_not_override_keyboard_focus_border() {
+        let text = 0x1b1b1b;
+        for high_contrast in [false, true] {
+            for marked in [false, true] {
+                assert_eq!(hover_border_color(true, marked, high_contrast, text), None);
+                assert_eq!(hover_border_color(false, marked, high_contrast, text),
+                    (marked || high_contrast).then_some(text));
+            }
+        }
+    }
+
+    #[test]
+    fn selection_underline_belongs_only_to_the_active_drawing_tool() {
+        let reference = include_str!("../../docs/design/index.html")
+            .split_once(".selected.tool::after{").unwrap().1
+            .split_once('}').unwrap().0;
+        assert!(reference.split(';').any(|rule| rule == "height:2px"));
+        for button in [Pen, Marker, Rectangle, Ellipse] {
+            assert_eq!(selection_underline(button, true), Some(2));
+            assert_eq!(selection_underline(button, false), None);
+        }
+        for button in [Shape, Palette, Width, Dim, Camera] {
+            assert_eq!(selection_underline(button, false), None);
+            assert_eq!(selection_underline(button, true), None);
+        }
+    }
+
+    #[test]
+    fn parameter_faces_replace_icons_and_follow_current_values() {
+        let mut state = ToolbarState {
+            tool: Pen, width: 2, color: 0x393939, dim_enabled: true, expanded: None,
+        };
+        for (color, width) in [(0x393939, 2), (0xca3538, 4), (0xfedcba, 8)] {
+            state.color = color;
+            state.width = width;
+            assert_eq!(tool_face(Palette, state), ToolFace::Color(color));
+            assert_eq!(tool_face(Width, state), ToolFace::Stroke(width));
+            assert_eq!(tool_face(Pen, state), ToolFace::Icon);
+        }
+    }
+
     #[test]
     fn selection_is_exclusive_and_commands_dont_select() {
         let mut s = ToolbarState {
@@ -398,7 +598,7 @@ mod tests {
     }
     #[test]
     fn names_and_context_routes() {
-        let copy = include_str!("../../docs/design/3.4-r3/copy.md");
+        let copy = include_str!("../../docs/design/copy.md");
         for b in ROW {
             assert!(copy.lines().any(|line| line
                 == format!(

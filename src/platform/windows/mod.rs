@@ -1,3 +1,5 @@
+mod capture_privacy;
+mod draft_capture;
 mod drafts;
 mod eyedropper;
 mod folder_picker;
@@ -8,11 +10,15 @@ mod canvas_window;
 #[cfg(test)]
 mod mouse_route_test;
 #[cfg(test)]
-mod menu_theme;
+mod markup_session_test;
 mod paint;
+#[cfg(test)]
+pub(crate) use paint::render_comparison_layer;
 mod panel;
 mod panel_theme;
 mod settings_window;
+#[cfg(test)]
+mod settings_pixels_test;
 mod settings;
 mod tray;
 mod tray_window;
@@ -20,6 +26,7 @@ mod uia_fragment;
 mod uia_properties;
 mod uia_provider;
 mod uia_tree;
+mod window_cloak;
 
 use crate::core::{Button, Drawing, InkSelection, Outline, Point, Style, Tool};
 use std::{cell::RefCell, io, mem::zeroed, ptr::null_mut};
@@ -29,7 +36,6 @@ use windows_sys::{
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::TB_THUMBPOSITION,
             HiDpi::*,
             Input::KeyboardAndMouse::*,
             Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW},
@@ -48,6 +54,7 @@ const OPEN_LABEL: &str = "Ctrl+Win+Z";
 const CLOSE: u32 = WM_APP + 1;
 const REFRESH_SETTINGS: u32 = WM_APP + 5;
 const RESTORE_TRAY: u32 = WM_APP + 4;
+const CAPTURE_NOTICE_DONE: u32 = WM_APP + 62;
 const TIP_WIDTH: i32 = 300;
 const TIP_HEIGHT: i32 = 32;
 const FIRST_MARKS_RETRY_TIMER: usize = 2;
@@ -58,6 +65,7 @@ struct State {
     picking: bool,
     draft_folder: Option<std::path::PathBuf>,
     draft_folder_read_error: Option<io::ErrorKind>,
+    capture_privacy: capture_privacy::CapturePrivacy,
     pending_frame: Option<paint::Frame>,
     style: Style,
     ink_selection: InkSelection,
@@ -66,14 +74,11 @@ struct State {
     applied_dim: u8,
     saved_dim: u8,
     veil_muted: bool,
-    hover: (usize, Option<std::time::Instant>),
     active: bool,
-    focus_hint: bool,
     camera_notice: bool,
     close_after_camera_notice: bool,
     retry_timer: Option<usize>,
     next_retry_timer: usize,
-    style_menu_open: bool,
     color_dialog: HWND,
     close_after_color_dialog: bool,
     modal_escape: bool,
@@ -91,14 +96,65 @@ struct State {
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State {
         drawing: Drawing::default(),picking:false, draft_folder:None,draft_folder_read_error:None,pending_frame:None,style: Style::default(), tool: Tool::Freehand,
+        capture_privacy: capture_privacy::CapturePrivacy::default(),
         ink_selection: InkSelection::Automatic, light_apps: true,
-        applied_dim: settings::DEFAULT, saved_dim: settings::DEFAULT, veil_muted:false, hover: (0, None), active: false,
-        focus_hint: false, camera_notice: false, close_after_camera_notice: false,
+        applied_dim: settings::DEFAULT, saved_dim: settings::DEFAULT, veil_muted:false, active: false,
+        camera_notice: false, close_after_camera_notice: false,
         retry_timer: None, next_retry_timer: FIRST_MARKS_RETRY_TIMER,
-        style_menu_open: false, color_dialog: null_mut(), close_after_color_dialog: false,modal_escape:false,
+        color_dialog: null_mut(), close_after_color_dialog: false,modal_escape:false,
         host: null_mut(), preferences: null_mut(), taskbar_created: 0,
         input: null_mut(), veil:null_mut(), marks: null_mut(), panel: null_mut(), tip: null_mut(),
     });
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_TOOLBAR_WORK_AREA: std::cell::Cell<Option<RECT>> = const { std::cell::Cell::new(None) };
+}
+
+fn toolbar_work_area(info: &MONITORINFO) -> RECT {
+    #[cfg(test)]
+    if let Some(work) = TEST_TOOLBAR_WORK_AREA.get() { return work; }
+    info.rcWork
+}
+
+fn toolbar_rect(work: RECT, dpi: u32) -> io::Result<RECT> {
+    use crate::ui::{ink_menu::{PALETTE_HEIGHT, PALETTE_WIDTH}, toolbar::Button as Item, toolbar_layout::ToolbarLayout};
+    let selected = STATE.with_borrow(|s| match s.tool {
+        Tool::Outline(Outline::Rectangle) => Item::Rectangle,
+        Tool::Outline(Outline::Ellipse) => Item::Ellipse,
+        Tool::Freehand if s.style.brush == crate::core::Brush::Marker => Item::Marker,
+        Tool::Freehand => Item::Pen,
+    });
+    let layout = ToolbarLayout::for_width(work.right - work.left, dpi, selected)
+        .ok_or_else(|| io::Error::other("Недостаточно места для панели разметки"))?;
+    let px = |value| panel::scale(value, dpi);
+    let (width, height) = (px(layout.width()), px(layout.height()));
+    let (left, top) = panel::toolbar_origin(work, dpi, (width, height), (px(PALETTE_WIDTH), px(PALETTE_HEIGHT)));
+    Ok(RECT { left, top, right: left + width, bottom: top + height })
+}
+
+fn reflow_toolbar_work_area(session: isize) -> io::Result<()> {
+    let input = STATE.with_borrow(|s| if s.active { s.input } else { null_mut() });
+    let toolbar = ink_windows::buttons_hwnd();
+    if input.is_null() || toolbar.is_null() || session != ink_windows::session() { return Ok(()); }
+    // SAFETY: These are the current GUI-thread windows. Query the canvas monitor,
+    // not the pointer, and leave display-resolution or DPI changes to their own routes.
+    unsafe {
+        let monitor = MonitorFromWindow(input, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let mut screen = RECT::default();
+        if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 || GetWindowRect(input, &mut screen) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let edges = |rect: RECT| (rect.left, rect.top, rect.right, rect.bottom);
+        let dpi = GetDpiForWindow(input);
+        if edges(screen) != edges(info.rcMonitor) || dpi == 0 || dpi != GetDpiForWindow(toolbar) {
+            return Ok(());
+        }
+        let work = toolbar_work_area(&info);
+        ink_windows::reflow_toolbar_client(toolbar, toolbar_rect(work, dpi)?, work)
+    }
 }
 
 thread_local! {static PICK_CHECK:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};static PICK_FAILED:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
@@ -121,6 +177,36 @@ pub fn check_document_pick() -> io::Result<()> {
 thread_local! {
     static UI: RefCell<Option<gpui::AsyncApp>> = const { RefCell::new(None) };
     static RUNTIME: RefCell<Option<Runtime>> = const { RefCell::new(None) };
+    static MARKUP_TRANSITION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MARKUP_RETIRING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MARKUP_NOTICES: RefCell<Vec<(gpui::WindowHandle<crate::ui::startup_notice::StartupNotice>, HWND)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn remove_markup_notices() {
+    let notices = MARKUP_NOTICES.take();
+    if let Some(mut cx) = UI.with_borrow(Clone::clone) {
+        for (view, hwnd) in notices {
+            let live = view.update(&mut cx, |_, window, _| settings_window::hwnd(window))
+                .is_ok_and(|current| current == Some(hwnd));
+            if live {
+                // SAFETY: The GPUI handle still refers to this HWND on this thread.
+                unsafe { ShowWindow(hwnd, SW_HIDE) };
+                let _ = view.update(&mut cx, |_, window, _| window.remove_window());
+            }
+        }
+    }
+}
+
+fn track_markup_notice(
+    cx: &mut gpui::AsyncApp,
+    view: gpui::WindowHandle<crate::ui::startup_notice::StartupNotice>,
+    hwnd: HWND,
+) {
+    // Prune notices already closed by the user without probing raw HWND identity.
+    let mut notices = MARKUP_NOTICES.take();
+    notices.retain(|(view, _)| view.update(cx, |_, _, _| ()).is_ok());
+    notices.push((view, hwnd));
+    MARKUP_NOTICES.replace(notices);
 }
 
 struct Runtime {
@@ -200,9 +286,9 @@ unsafe extern "system" fn filter_keys(code: i32, remove: WPARAM, data: LPARAM) -
         if code >= 0 && remove == PM_REMOVE as WPARAM && data != 0 {
             let event = *(data as *const MSG);
             if !event.hwnd.is_null() && matches!(event.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
-                let (input, marks, panel) = STATE.with_borrow(|s| (s.input, s.marks, s.panel));
-                if !canvas_window::owns(event.hwnd) && !panel.is_null() && (event.hwnd == input || event.hwnd == panel || IsChild(panel, event.hwnd) != 0)
-                    && (canvas_history_key(&event, input, marks) || panel::keyboard(&event, input, panel))
+                let (input, marks) = STATE.with_borrow(|s| (s.input, s.marks));
+                if event.hwnd == input && !canvas_window::owns(event.hwnd)
+                    && canvas_history_key(&event, input, marks)
                 {
                     (*(data as *mut MSG)).message = WM_NULL;
                 }
@@ -239,11 +325,10 @@ fn open_startup_notice(cx: &mut gpui::App, notice: crate::ui::startup_notice::No
 fn show_markup_notice(hwnd: HWND) -> io::Result<()> {
     // GPUI defers native placement for windows created hidden.
     settings_window::place_initial(hwnd, 440, 210)?;
+    let affinity = STATE.with_borrow(|state| state.capture_privacy.markup_controls_affinity());
     // SAFETY: The hidden HWND belongs to this thread; no GPUI borrow is held.
     unsafe {
-        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        capture_privacy::apply_control(hwnd, capture_privacy::CaptureControl::Markup, affinity)?;
         if SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) == 0
         {
@@ -329,35 +414,8 @@ fn start_native(cx: &mut gpui::App) -> io::Result<Runtime> {
 }
 #[cfg(test)]
 thread_local! {static TEST_ERRORS:std::cell::RefCell<Option<Vec<String>>>=const{std::cell::RefCell::new(None)};}
-fn show_error(owner: HWND, context: &str, error: &io::Error) {
-    #[cfg(test)]
-    if TEST_ERRORS.with_borrow_mut(|slot| {
-        if let Some(events) = slot {
-            events.push(format!("{context}\n{error}"));
-            true
-        } else {
-            false
-        }
-    }) {
-        return;
-    }
-    error_message(owner, context, error, MB_OK);
-}
-
-fn error_message(owner: HWND, context: &str, error: &io::Error, buttons: u32) -> i32 {
-    let text: Vec<_> = format!("{context}\n\n{error}")
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    // SAFETY: The message buffer and optional owner are valid for the modal call.
-    unsafe {
-        MessageBoxW(
-            owner,
-            text.as_ptr(),
-            w!("Highlight"),
-            buttons | MB_ICONERROR,
-        )
-    }
+fn show_error(notice: crate::ui::startup_notice::Notice, error: &io::Error) {
+    show_gpui_notice(notice, error);
 }
 
 fn active_opacity(dim: u8) -> u8 {
@@ -397,7 +455,10 @@ fn save_before_escape(input: HWND) -> bool {
     let mut capture_failed = false;
     match attempt_draft(
         || {
-            let result = paint::capture_frame(input);
+            let (veil, cloak_controls) = STATE.with_borrow(|s| {
+                (s.veil, s.capture_privacy.draft_needs_cloaking())
+            });
+            let result = draft_capture::capture(input, veil, cloak_controls);
             capture_failed = result.is_err();
             result
         },
@@ -440,6 +501,51 @@ fn save_before_escape(input: HWND) -> bool {
         }
     }
 }
+fn exit_markup_after_save(input: HWND, session: isize, save: impl FnOnce(HWND) -> bool) {
+    let current = || session == ink_windows::session()
+        && STATE.with_borrow(|s| s.active && s.input == input);
+    if current() && save(input) && current() {
+        // SAFETY: The same active session still owns this HWND on the GUI thread.
+        unsafe { request_overlay_close(input) };
+    }
+}
+
+// Only the launching process opts in; never persist this switch or inspect geometry.
+fn observe_markup(event: &str, drawing: &Drawing) {
+    use std::{io::Write, sync::OnceLock};
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var_os("HIGHLIGHT_MARKUP_DIAGNOSTICS").as_deref() == Some(std::ffi::OsStr::new("1"))) {
+        let _ = writeln!(io::stderr(), "{}", markup_observation(event, drawing));
+    }
+}
+
+fn markup_observation(event: &str, drawing: &Drawing) -> String {
+    let has_gesture = drawing.has_gesture();
+    // marks() appends the provisional mark, which is not completed history.
+    let completed = drawing.marks().count() - usize::from(has_gesture);
+    let mut styles = drawing.marks().take(completed).map(|m| match m.style.brush {
+        crate::core::Brush::Pen => "Pen",
+        crate::core::Brush::Marker => "Marker",
+    });
+    let first = styles.next().unwrap_or("none");
+    let second = styles.next().unwrap_or("none");
+    format!("event={event} marks={completed} has_gesture={has_gesture} first={first} second={second}")
+}
+
+#[test]
+fn passive_markup_observation_excludes_unfinished_mark() {
+    let mut drawing = Drawing::default();
+    let p = Point { x: 12, y: 34 };
+    for (brush, expected) in [(crate::core::Brush::Marker, "marks=1 has_gesture=false first=Marker second=none"), (crate::core::Brush::Pen, "marks=2 has_gesture=false first=Marker second=Pen")] {
+        drawing.begin(Button::Primary, Tool::Freehand, Style { brush, ..Style::default() }, p);
+        if brush == crate::core::Brush::Marker {
+            assert_eq!(markup_observation("probe", &drawing), "event=probe marks=0 has_gesture=true first=none second=none");
+        }
+        drawing.release(Button::Primary, Point { x: 17, y: 39 });
+        assert_eq!(markup_observation("release", &drawing), format!("event=release {expected}"));
+    }
+}
+
 fn toolbar_action(action: crate::ui::toolbar::Action) {
     use crate::ui::toolbar::{Action, Button as B};
     use crate::core::Brush;
@@ -448,8 +554,12 @@ fn toolbar_action(action: crate::ui::toolbar::Action) {
         Action::Activate(b @ (B::Pen | B::Marker | B::Rectangle | B::Ellipse)) => STATE.with_borrow_mut(|s| {
             s.tool = match b { B::Rectangle => Tool::Outline(Outline::Rectangle), B::Ellipse => Tool::Outline(Outline::Ellipse), _ => Tool::Freehand };
             s.style.brush = if b == B::Marker { Brush::Marker } else { Brush::Pen };
+            match b {
+                B::Marker => observe_markup("select-marker", &s.drawing),
+                B::Pen => observe_markup("select-pen", &s.drawing),
+                _ => (),
+            }
         }),
-        Action::Activate(b @ (B::Width | B::Dim)) => { if let Err(error) = toolbar_options::open(b) { show_gpui_notice(crate::ui::startup_notice::Notice::InkControlsOpen, &error); } }
         Action::Activate(B::Camera) => { let panel = STATE.with_borrow(|s| s.panel); unsafe { launch_capture(panel) }; }
         Action::ToggleDim => {
             let (veil, muted, dim) = STATE.with_borrow(|s| (s.veil,s.veil_muted,s.applied_dim));
@@ -475,7 +585,7 @@ fn preview_toolbar_dim(dim: u8) {
     let veil = STATE.with_borrow(|s| s.veil);
     if unsafe { SetLayeredWindowAttributes(veil, 0, active_opacity(dim), LWA_ALPHA) } != 0 { update_dim_controls(dim); }
 }
-fn change_preferred_dim(hwnd: HWND, dim: u8) {
+fn change_preferred_dim(dim: u8) {
     let (input, applied, saved) =
         STATE.with_borrow(|state| (state.veil, state.applied_dim, state.saved_dim));
     if saved == dim && applied == dim {
@@ -485,7 +595,7 @@ fn change_preferred_dim(hwnd: HWND, dim: u8) {
     if unsafe { SetLayeredWindowAttributes(input, 0, active_opacity(dim), LWA_ALPHA) } == 0 {
         let error = io::Error::last_os_error();
         update_dim_controls(applied);
-        show_error(hwnd, "Не удалось изменить затемнение.", &error);
+        show_error(crate::ui::startup_notice::Notice::DimmingUnavailable, &error);
         return;
     }
     if let Err(error) = settings::save(dim) {
@@ -496,11 +606,7 @@ fn change_preferred_dim(hwnd: HWND, dim: u8) {
         } else {
             update_dim_controls(saved);
         }
-        show_error(
-            hwnd,
-            "Не удалось сохранить настройку. Проверьте доступ к папке настроек.",
-            &error,
-        );
+        show_error(crate::ui::startup_notice::Notice::DimmingSave, &error);
         return;
     }
     STATE.with_borrow_mut(|state| state.saved_dim = dim);
@@ -508,27 +614,36 @@ fn change_preferred_dim(hwnd: HWND, dim: u8) {
 }
 
 fn show_gpui_notice(notice: crate::ui::startup_notice::Notice, error: &dyn std::fmt::Display) {
+    #[cfg(test)]
+    if TEST_ERRORS.with_borrow_mut(|slot| {
+        slot.as_mut().is_some_and(|events| {
+            events.push(format!("{}: {error}", notice.copy(settings_window::language()).0));
+            true
+        })
+    }) { return; }
     queue_gpui_notice(notice, error, None);
 }
 
 fn show_rgb_notice(error: &io::Error, session: isize) {
-    show_ink_notice(crate::ui::startup_notice::Notice::RgbDialog, error, session, crate::ui::ink_buttons::Command::Palette);
+    show_ink_notice(crate::ui::startup_notice::Notice::RgbDialog, error, session, crate::ui::toolbar::Button::Palette);
 }
 
-fn show_ink_notice(notice: crate::ui::startup_notice::Notice, error: &dyn std::fmt::Display, session: isize, anchor: crate::ui::ink_buttons::Command) {
+fn show_ink_notice(notice: crate::ui::startup_notice::Notice, error: &dyn std::fmt::Display, session: isize, anchor: crate::ui::toolbar::Button) {
     queue_gpui_notice(notice, error, Some((session, anchor)));
 }
 
-fn queue_gpui_notice(notice: crate::ui::startup_notice::Notice, error: &dyn std::fmt::Display, return_to: Option<(isize, crate::ui::ink_buttons::Command)>) {
+fn queue_gpui_notice(notice: crate::ui::startup_notice::Notice, error: &dyn std::fmt::Display, return_to: Option<(isize, crate::ui::toolbar::Button)>) {
     eprintln!("{}: {error:#}", notice.copy(settings_window::language()).0);
+    let source_session = ink_windows::session();
+    let over_markup = STATE.with_borrow(|s| s.active);
     if let Some(cx) = UI.with_borrow(Clone::clone) {
         cx.spawn(async move |cx| {
-            if return_to.is_some_and(|(session, _)| {
-                session != ink_windows::session() || !ink_windows::markup_has_foreground(None)
+            let current = ink_windows::session();
+            if (over_markup && source_session != current) || return_to.is_some_and(|(session, _)| {
+                session != current || !ink_windows::markup_has_foreground(None)
             }) {
                 return;
             }
-            let over_markup = STATE.with_borrow(|state| state.active);
             let result = (|| -> gpui::Result<()> {
                 let handle = cx.update(|app| open_startup_notice(app, notice, false, over_markup))??;
                 let shown = (|| -> gpui::Result<Option<HWND>> {
@@ -545,6 +660,9 @@ fn queue_gpui_notice(notice: crate::ui::startup_notice::Notice, error: &dyn std:
                         return Err(error);
                     }
                 };
+                if over_markup && let Some(hwnd) = hwnd {
+                    track_markup_notice(cx, handle, hwnd);
+                }
                 if let Some((session, anchor)) = return_to {
                     let id = gpui::AnyWindowHandle::from(handle).window_id();
                     cx.update(|app| {
@@ -593,8 +711,7 @@ fn update_ink_theme(light: Option<bool>) {
             state.light_apps = light;
         }
     });
-    // Theme and system colors affect the shape sample even for fixed RGB ink.
-    refresh_ink_color(true);
+    refresh_ink_color();
 }
 
 fn finish_eyedropper_sample(session: isize, sampled: io::Result<u32>) {
@@ -611,37 +728,23 @@ fn finish_eyedropper_sample(session: isize, sampled: io::Result<u32>) {
             crate::ui::startup_notice::Notice::PickColor,
             &error,
             session,
-            crate::ui::ink_buttons::Command::Palette,
+            crate::ui::toolbar::Button::Palette,
         ),
     }
 }
 
 fn select_ink(selection: InkSelection) {
     STATE.with_borrow_mut(|state| state.ink_selection = selection);
-    refresh_ink_color(false);
+    refresh_ink_color();
 }
 
-fn refresh_ink_color(theme_changed: bool) {
-    let (panel, changed) = STATE.with_borrow_mut(|state| {
-        let rgb = state.ink_selection.rgb(state.light_apps);
-        let changed = state.style.rgb != rgb;
-        state.style.rgb = rgb;
-        (state.panel, changed)
-    });
-    #[cfg(test)]
-    if changed || theme_changed {
-        panel::invalidate_color_samples(panel);
-    }
-    #[cfg(not(test))]
-    let _ = (panel, changed, theme_changed);
+fn refresh_ink_color() {
+    STATE.with_borrow_mut(|state| state.style.rgb = state.ink_selection.rgb(state.light_apps));
+    ink_windows::refresh_toolbar();
 }
 
 fn update_dim_controls(dim: u8) {
-    let panel = STATE.with_borrow_mut(|state| {
-        state.applied_dim = dim;
-        state.panel
-    });
-    panel::set_dim(panel, dim);
+    STATE.with_borrow_mut(|state| state.applied_dim = dim);
 }
 
 struct Hotkey(HWND, i32);
@@ -740,7 +843,7 @@ impl Windows {
                 common | WS_EX_CONTROLPARENT,
                 input.0,
                 true,
-                (0, 0, panel::WIDTH, panel::HEIGHT),
+                (0, 0, crate::ui::toolbar::TOOLBAR_WIDTH, crate::ui::toolbar::TOOLBAR_HEIGHT),
             )?;
             let tip = OwnedWindow::new(
                 instance,
@@ -821,19 +924,20 @@ impl Windows {
             };
             let tip_width = (TIP_WIDTH * tip_dpi / 96).min(width);
             let tip_height = (TIP_HEIGHT * tip_dpi / 96).min(height);
-            let dpi = panel::fit(tip_dpi as u32, width);
-            let panel_width = panel::scale(panel::WIDTH, dpi);
-            let panel_height = panel::scale(panel::HEIGHT, dpi);
+            let dpi = tip_dpi as u32;
+            let row = toolbar_rect(toolbar_work_area(&info), dpi)?;
+            let (panel_left, panel_top) = (row.left, row.top);
+            let (panel_width, panel_height) = (row.right - row.left, row.bottom - row.top);
             // GPUI lays out its buttons; only position the native anchor below.
-            let tip_top = (24 + panel_height).min(height - tip_height);
+            let tip_top = (panel_top - top + 4 + panel_height).min(height - tip_height);
             for (hwnd, x, y, w, h) in [
                 (STATE.with_borrow(|s| s.input), left, top, width, height),
                 (self.veil.0, left, top, width, height),
                 (self.marks.0, left, top, width, height),
                 (
                     self.panel.0,
-                    left + ((width - panel_width) / 2).max(0),
-                    top + 20,
+                    panel_left,
+                    panel_top,
                     panel_width,
                     panel_height,
                 ),
@@ -863,17 +967,32 @@ impl Windows {
     }
 
     fn toggle(&self) {
+        self.toggle_with(
+            || self.layout_current_screen(), canvas_window::refresh,
+            |dpi| ink_windows::show(self.panel.0, dpi),
+        );
+    }
+
+    fn toggle_with(
+        &self,
+        layout: impl FnOnce() -> io::Result<u32>,
+        refresh: impl FnOnce() -> gpui::Result<()>,
+        show_toolbar: impl FnOnce(u32) -> gpui::Result<()>,
+    ) {
+        // Native show/hide operations can dispatch messages synchronously. A nested
+        // toggle must not start a new session while this one is being retired.
+        if MARKUP_RETIRING.get() || MARKUP_TRANSITION.replace(true) { return; }
+        struct Transition;
+        impl Drop for Transition {
+            fn drop(&mut self) { MARKUP_TRANSITION.set(false); }
+        }
+        let _transition = Transition;
         if STATE.with_borrow(|state| state.active) {
             self.hide();
             return;
         }
-        let host = STATE.with_borrow(|state| state.host);
         if let Err(error) = restore_saved_veil(self.veil.0) {
-            show_error(
-                host,
-                "Не удалось восстановить сохранённое затемнение перед открытием.",
-                &error,
-            );
+            show_error(crate::ui::startup_notice::Notice::MarkupOpen, &error);
             return;
         }
         let canvas = match canvas_window::create() {
@@ -881,14 +1000,16 @@ impl Windows {
             Err(error) => { show_gpui_notice(crate::ui::startup_notice::Notice::InkControlsOpen, &error); return; }
         };
         STATE.with_borrow_mut(|s| s.input = canvas);
-        let dpi = match self.layout_current_screen() {
+        let dpi = match layout() {
             Ok(dpi) => dpi,
             Err(error) => {
-                show_error(host, "Не удалось разместить окна разметки.", &error);
+                self.hide();
+                show_error(crate::ui::startup_notice::Notice::MarkupOpen, &error);
                 return;
             }
         };
-        if let Err(error) = canvas_window::refresh() {
+        if let Err(error) = refresh() {
+            self.hide();
             show_gpui_notice(crate::ui::startup_notice::Notice::InkControlsOpen, &error);
             return;
         }
@@ -913,19 +1034,20 @@ impl Windows {
             if shown == 0 {
                 let error = io::Error::last_os_error();
                 self.hide();
-                show_error(
-                    host,
-                    &format!("Не удалось показать слой «{layer}»."),
-                    &error,
-                );
+                eprintln!("Could not show overlay layer {layer}: {error}");
+                show_error(crate::ui::startup_notice::Notice::MarkupOpen, &error);
                 return;
             }
         }
-        if let Err(error) = ink_windows::show(self.panel.0, dpi) {
-            self.hide();
-            show_gpui_notice(crate::ui::startup_notice::Notice::InkControlsOpen, &error);
-            return;
-        }
+        complete_markup_open(
+            || show_toolbar(dpi),
+            || self.hide(),
+            show_gpui_notice,
+            || self.finish_open(canvas),
+        );
+    }
+
+    fn finish_open(&self, canvas: HWND) {
         let prefs = STATE.with_borrow(|state| state.preferences);
         // SAFETY: The overlay and preferences HWNDs belong to the main GUI thread.
         unsafe {
@@ -937,9 +1059,10 @@ impl Windows {
                     return;
                 }
             } else if SetForegroundWindow(canvas) == 0 {
-                show_focus_hint(self.tip.0);
+                show_focus_hint();
             }
         }
+        capture_privacy::refresh_tray_for_markup_mode();
         // GPUI owns toolbar hover feedback.
     }
 
@@ -950,81 +1073,118 @@ impl Windows {
     }
 }
 
-unsafe fn show_focus_hint(tip: HWND) {
-    let text: Vec<_> = format!("Нет фокуса. Выход: {OPEN_LABEL}")
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    STATE.with_borrow_mut(|state| state.focus_hint = true);
-    // SAFETY: tip is the existing live transparent, no-activate tooltip window.
-    unsafe {
-        SetWindowTextW(tip, text.as_ptr());
-        InvalidateRect(tip, std::ptr::null(), 1);
-        ShowWindow(tip, SW_SHOWNOACTIVATE);
+/// Complete the opening after the overlay layers become visible. The toolbar
+/// must succeed before the caller restores focus or publishes the active tray state.
+fn complete_markup_open(
+    show_toolbar: impl FnOnce() -> gpui::Result<()>,
+    hide_overlay: impl FnOnce(),
+    notify: impl FnOnce(crate::ui::startup_notice::Notice, &dyn std::fmt::Display),
+    finish_open: impl FnOnce(),
+) {
+    match show_toolbar() {
+        Ok(()) => finish_open(),
+        Err(error) => {
+            hide_overlay();
+            notify(crate::ui::startup_notice::Notice::InkControlsOpen, &error);
+        }
     }
 }
 
-unsafe fn update_tip(input: HWND, panel: HWND, tip: HWND) {
-    // SAFETY: These are the live windows of the annotation overlay.
-    unsafe {
-        let (focus_hint, camera_notice) =
-            STATE.with_borrow(|state| (state.focus_hint, state.camera_notice));
-        if camera_notice {
-            return;
-        }
-        if focus_hint {
-            let foreground = GetForegroundWindow();
-            if (foreground != input || GetFocus() != input) && foreground != panel {
-                return;
-            }
-            STATE.with_borrow_mut(|state| state.focus_hint = false);
-            ShowWindow(tip, SW_HIDE);
-        }
-        panel::tooltip(panel, tip);
+#[test]
+fn toolbar_show_failure_hides_before_notice_and_allows_retry() {
+    use crate::ui::startup_notice::Notice;
+    use std::cell::Cell;
+
+    let calls = RefCell::new(Vec::new());
+    let layers_visible = Cell::new(false);
+    for succeeds in [false, true] {
+        assert!(!layers_visible.replace(true)); // Layers have just been shown.
+        complete_markup_open(
+            || {
+                assert!(layers_visible.get());
+                calls.borrow_mut().push("show toolbar");
+                if succeeds {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("injected toolbar failure").into())
+                }
+            },
+            || {
+                assert!(layers_visible.replace(false));
+                calls.borrow_mut().push("hide markup");
+            },
+            |notice, error| {
+                assert!(!layers_visible.get());
+                assert!(matches!(notice, Notice::InkControlsOpen));
+                assert_eq!(error.to_string(), "injected toolbar failure");
+                calls.borrow_mut().push("notify");
+            },
+            || {
+                assert!(layers_visible.get());
+                calls.borrow_mut().push("finish opening");
+            },
+        );
+        assert_eq!(layers_visible.get(), succeeds);
     }
+    assert_eq!(
+        calls.into_inner(),
+        ["show toolbar", "hide markup", "notify", "show toolbar", "finish opening"],
+    );
+}
+
+fn show_focus_hint() {
+    let Some(cx) = UI.with_borrow(Clone::clone) else { return };
+    let session = ink_windows::session();
+    cx.spawn(async move |cx| {
+        if let Err(error) = ink_windows::show_focus_hint(cx, session) {
+            eprintln!("Markup focus hint: {error}");
+        }
+    }).detach();
 }
 
 unsafe fn hide_overlay(input: HWND, marks: HWND, panel: HWND, tip: HWND) {
+    if MARKUP_RETIRING.replace(true) { return; }
+    struct Retiring;
+    impl Drop for Retiring {
+        fn drop(&mut self) { MARKUP_RETIRING.set(false); }
+    }
+    let _retiring = Retiring;
     let retry = STATE.with_borrow_mut(|state| {
         state.active = false;
-        state.focus_hint = false;
-        state.hover = (0, None);
         state.picking = false;
         state.modal_escape = false;
+        state.camera_notice = false;
+        state.close_after_camera_notice = false;
+        state.close_after_color_dialog = false;
         state.drawing = Drawing::default();
         state.pending_frame = None;
+        if canvas_window::owns(input) {
+            state.input = null_mut();
+        }
         state.retry_timer.take()
     });
-    canvas_window::reset();
-    ink_windows::hide();
+    ink_windows::end_session(panel);
+    remove_markup_notices();
+    capture_privacy::refresh_tray_for_markup_mode();
     // SAFETY: All HWNDs are live; no State borrow crosses Win32 calls.
     unsafe {
-        if STATE.with_borrow(|state| state.style_menu_open) {
-            EndMenu();
-        }
-        let capture = GetCapture();
-        if capture == input || IsChild(panel, capture) != 0 {
+        if !input.is_null() && GetCapture() == input {
             ReleaseCapture();
         }
-        KillTimer(panel, panel::HOVER_TIMER);
         if let Some(id) = retry {
             KillTimer(marks, id);
         }
         let veil = STATE.with_borrow(|s| s.veil);
-        for hwnd in [tip, panel, marks, veil, input] {
-            ShowWindow(hwnd, SW_HIDE);
+        for hwnd in [input, tip, panel, marks, veil] {
+            if !hwnd.is_null() { ShowWindow(hwnd, SW_HIDE); }
         }
+        canvas_window::shutdown();
         let prefs = STATE.with_borrow(|state| state.preferences);
         if !prefs.is_null() {
             let _ = settings_window::set_above_overlay(prefs, false);
         }
         if let Err(error) = restore_saved_veil(veil) {
-            let host = STATE.with_borrow(|s| s.host);
-            show_error(
-                host,
-                "Не удалось восстановить сохранённое затемнение.",
-                &error,
-            );
+            show_error(crate::ui::startup_notice::Notice::DimmingUnavailable, &error);
         }
     }
 }
@@ -1090,11 +1250,6 @@ unsafe fn handle_upload_result(marks: HWND, is_retry: bool, result: io::Result<(
             hide_overlay(input, marks, panel, tip);
         }
     }
-}
-
-fn slider_notification(slider: HWND, sender: HWND, code: u32) -> bool {
-    // The Win32 UI Automation trackbar proxy sends TB_THUMBPOSITION without a sender.
-    sender == slider || (sender.is_null() && code == TB_THUMBPOSITION)
 }
 
 fn is_open_shortcut(id: WPARAM, chord: LPARAM) -> bool {
@@ -1242,7 +1397,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         host,
         active,
         camera_notice,
-        style_menu_open,
         taskbar_created,
     ) = STATE.with_borrow(|s| {
         (
@@ -1253,7 +1407,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             s.host,
             s.active,
             s.camera_notice,
-            s.style_menu_open,
             s.taskbar_created,
         )
     });
@@ -1274,11 +1427,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 0
             }
             tray::CALLBACK
-                if hwnd == host && !camera_notice && !style_menu_open
+                if hwnd == host && !camera_notice
                     && !settings_window::picker_open()
                     && STATE.with_borrow(|s| s.color_dialog.is_null()) =>
             {
-                if let Some(anchor) = tray::anchor(host, l as WPARAM, w) {
+                if tray::opens_settings(l as WPARAM) {
+                    if let Some(mut cx) = UI.with_borrow(Clone::clone) {
+                        // Activating Settings also dismisses the tray popup via its focus-loss handler.
+                        if let Err(error) = settings_window::show(&mut cx) {
+                            show_gpui_notice(crate::ui::startup_notice::Notice::SettingsOpen, &error);
+                        }
+                    }
+                } else if let Some(anchor) = tray::anchor(host, l as WPARAM, w) {
                     if let Some(mut cx) = UI.with_borrow(Clone::clone) {
                         if let Err(error) = tray_window::show(&mut cx, anchor) {
                             tray_window::restore_focus();
@@ -1345,18 +1505,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 }
                 0
             }
+            CAPTURE_NOTICE_DONE if hwnd == host => {
+                finish_capture_notice(l, w != 0);
+                0
+            }
             WM_CLOSE if hwnd == host => {
-                canvas_window::shutdown();
+                if active {
+                    hide_overlay(input, marks, panel, tip);
+                }
                 PostQuitMessage(0);
                 0
             }
             WM_PAINT if STATE.with_borrow(|s| hwnd == s.veil) => {
-                paint::window(hwnd, hwnd, marks, tip);
+                paint::window(hwnd, true);
                 0
             }
             WM_PAINT if hwnd == input || hwnd == marks || hwnd == panel || hwnd == tip => {
-                paint::window(hwnd, input, marks, tip);
-                if hwnd == marks && active && STATE.with_borrow(|s| s.retry_timer.is_none()) {
+                paint::window(hwnd, hwnd == input);
+                if hwnd == marks && active && !canvas_window::owns(input)
+                    && STATE.with_borrow(|s| s.retry_timer.is_none())
+                {
                     upload_marks(marks, false);
                 }
                 0
@@ -1395,7 +1563,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 if settings_window::picker_open() {
                     return 0;
                 }
-                if camera_notice || STATE.with_borrow(|s| !s.color_dialog.is_null() || s.style_menu_open) {
+                if camera_notice || STATE.with_borrow(|s| !s.color_dialog.is_null()) {
                     if active { request_overlay_close(input); }
                 } else if let Some(windows) = RUNTIME.with_borrow(|r| r.as_ref().map(|r| r.windows.clone())) {
                     windows.toggle();
@@ -1468,75 +1636,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 0
             }
             WM_KEYDOWN if active && hwnd == input && w == VK_ESCAPE as usize => {
-                if save_before_escape(hwnd) {
-                    request_overlay_close(hwnd);
-                }
-                0
-            }
-            WM_TIMER
-                if active
-                    && !camera_notice
-                    && !style_menu_open
-                    && hwnd == panel
-                    && w == panel::HOVER_TIMER =>
-            {
-                update_tip(input, panel, tip);
-                0
-            }
-            WM_COMMAND
-                if active
-                    && !camera_notice
-                    && !style_menu_open
-                    && hwnd == panel
-                    && l != 0
-                    && (w >> 16) & 0xffff == 0 =>
-            {
-                panel::command(panel, w & 0xffff);
-                0
-            }
-            WM_CONTEXTMENU
-                if active
-                    && !camera_notice
-                    && hwnd == panel
-                    && panel::toggle_veil(panel, w as HWND) =>
-            {
-                0
-            }
-            WM_HSCROLL if active && !camera_notice && hwnd == panel => {
-                panel::scroll(panel, input, l as HWND, w as u32 & 0xffff);
+                exit_markup_after_save(hwnd, ink_windows::session(), save_before_escape);
                 0
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE
                 if !panel.is_null() && hwnd == host =>
             {
                 update_ink_theme(ink_color::apps_use_light_theme());
+                let reflow = (msg == WM_SETTINGCHANGE && active).then(ink_windows::session);
                 if let Some(cx) = UI.with_borrow(Clone::clone) {
-                    cx.spawn(async |cx| { let _ = cx.update(update_contrast); }).detach();
+                    cx.spawn(async move |cx| {
+                        let _ = cx.update(update_contrast);
+                        if let Some(session) = reflow {
+                            if let Err(error) = reflow_toolbar_work_area(session) {
+                                eprintln!("Could not reflow markup toolbar: {error}");
+                            }
+                        }
+                    }).detach();
                 }
-                RedrawWindow(
-                    panel,
-                    std::ptr::null(),
-                    null_mut(),
-                    RDW_INVALIDATE | RDW_ALLCHILDREN,
-                );
-                InvalidateRect(tip, std::ptr::null(), 1);
                 0
             }
-            #[cfg(test)]
-            WM_MEASUREITEM
-                if hwnd == panel && menu_theme::measure(hwnd, l) =>
-            {
-                1
-            }
-            #[cfg(test)]
-            WM_DRAWITEM
-                if hwnd == panel && menu_theme::draw(hwnd, l) =>
-            {
-                1
-            }
-            #[cfg(test)]
-            WM_MEASUREITEM if hwnd == panel && panel::measure_menu(hwnd, l) => 1,
-            WM_DRAWITEM if hwnd == panel && panel::draw_button(l) => 1,
             WM_LBUTTONDOWN | WM_RBUTTONDOWN if active && !camera_notice && hwnd == input => {
                 if GetForegroundWindow() == hwnd && GetFocus() != hwnd {
                     SetFocus(hwnd);
@@ -1633,44 +1752,84 @@ unsafe fn launch_capture(hwnd: HWND) {
     // SAFETY: The panel and pointers are valid; the URI has no callback or auto-save option.
     if !unsafe { dispatch_capture(&mut launch) } {
         let error = io::Error::last_os_error();
-        with_camera_notice(|| {
-            error_message(
-                hwnd,
-                "Не удалось открыть «Ножницы». Проверьте, что они установлены.\n\nOK — вернуться к рисунку. Отмена или Esc — закрыть разметку и убрать пометки.",
-                &error,
-                MB_OKCANCEL,
-            ) == IDCANCEL
-        });
+        show_capture_notice(&error);
     }
 }
 
-fn with_camera_notice(show: impl FnOnce() -> bool) {
-    let (input, tip) = STATE.with_borrow_mut(|state| {
-        state.camera_notice = true;
-        (state.input, state.tip)
+fn show_capture_notice(error: &io::Error) {
+    use crate::ui::startup_notice::Notice;
+    eprintln!("{}: {error}", Notice::CaptureUnavailable.copy(settings_window::language()).0);
+    let Some(cx) = UI.with_borrow(Clone::clone) else { return };
+    let session = ink_windows::session();
+    let host = STATE.with_borrow_mut(|s| {
+        if !s.active || s.camera_notice { return None; }
+        s.camera_notice = true;
+        Some(s.host)
     });
-    // SAFETY: The overlay owns both windows for the lifetime of the main GUI loop.
-    unsafe {
-        let restore_input = IsWindowEnabled(input) != 0;
-        if restore_input {
-            EnableWindow(input, 0);
+    let Some(host) = host else { return };
+    ink_windows::hide_focus_hint();
+    cx.spawn(async move |cx| {
+        if session != ink_windows::session() { return; }
+        let result = (|| -> gpui::Result<()> {
+            let handle = cx.update(|app| open_startup_notice(app, Notice::CaptureUnavailable, false, true))??;
+            let shown = (|| -> gpui::Result<()> {
+                let hwnd = handle.update(cx, |view, window, cx| {
+                    view.on_capture_result(move |cancel| {
+                        // Run native cleanup after the GPUI callback has returned.
+                        unsafe { PostMessageW(host, CAPTURE_NOTICE_DONE, usize::from(cancel), session) };
+                    });
+                    window.on_window_should_close(cx, move |_, _| {
+                        unsafe { PostMessageW(host, CAPTURE_NOTICE_DONE, 1, session) };
+                        true
+                    });
+                    settings_window::hwnd(window)
+                })?.ok_or_else(|| io::Error::other("Missing capture notice HWND"))?;
+                show_markup_notice(hwnd)?;
+                track_markup_notice(cx, handle, hwnd);
+                Ok(())
+            })();
+            if shown.is_err() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+            shown
+        })();
+        if let Err(error) = result {
+            eprintln!("Capture notice: {error}");
+            finish_capture_notice(session, false);
         }
-        ShowWindow(tip, SW_HIDE);
-        let dismissed_with_cancel = show();
-        let (close, restore_hint) = STATE.with_borrow_mut(|state| {
-            state.camera_notice = false;
-            (
-                std::mem::take(&mut state.close_after_camera_notice),
-                state.active && state.focus_hint,
-            )
+    }).detach();
+}
+
+fn resolve_capture_notice(s: &mut State, cancel: bool) -> Option<(HWND, bool)> {
+    if !std::mem::take(&mut s.camera_notice) { return None; }
+    let close = std::mem::take(&mut s.close_after_camera_notice) || cancel;
+    s.active.then_some((s.input, close))
+}
+
+#[test]
+fn capture_notice_resolves_once_and_honors_a_pending_close() {
+    for (pending, cancel, expected) in [(false, false, false), (false, true, true), (true, false, true)] {
+        STATE.with_borrow_mut(|s| {
+            s.active = true;
+            s.camera_notice = true;
+            s.close_after_camera_notice = pending;
+            assert_eq!(resolve_capture_notice(s, cancel), Some((s.input, expected)));
+            assert_eq!(resolve_capture_notice(s, cancel), None);
+            assert!(!s.close_after_camera_notice);
         });
-        if restore_input {
-            EnableWindow(input, 1);
-        }
-        if close || dismissed_with_cancel {
-            request_overlay_close(input);
-        } else if restore_hint {
-            show_focus_hint(tip);
+    }
+    STATE.with_borrow_mut(|s| s.active = false);
+}
+
+fn finish_capture_notice(session: isize, cancel: bool) {
+    if session != ink_windows::session() { return; }
+    let next = STATE.with_borrow_mut(|s| resolve_capture_notice(s, cancel));
+    if let Some((input, close)) = next {
+        if close {
+            // SAFETY: The current session still owns this canvas.
+            unsafe { request_overlay_close(input); }
+        } else if !ink_windows::focus_toolbar(crate::ui::toolbar::Button::Camera) {
+            show_focus_hint();
         }
     }
 }
@@ -1902,6 +2061,47 @@ mod recovery_tests {
     }
 
     #[test]
+    fn draft_capture_failure_preserves_drawing_and_allows_retry_in_memory() {
+        let folder = std::path::PathBuf::from("unused-in-memory-draft-folder");
+        let point = Point { x: 1, y: 0 };
+        STATE.with_borrow_mut(|s| {
+            s.draft_folder = Some(folder.clone());
+            s.drawing = Drawing::default();
+            s.pending_frame = None;
+            assert!(s.drawing.begin(Button::Primary, Tool::Freehand, s.style, point));
+            assert_eq!(s.drawing.release(Button::Primary, point), Some(false));
+        });
+        let original: Vec<_> = STATE.with_borrow(|s| s.drawing.marks().cloned().collect());
+        assert_eq!(original.len(), 1);
+        let error = attempt_draft(
+            || Err(io::Error::other("simulated compositor failure")),
+            |_, _| panic!("capture failure must not reach storage"),
+        ).unwrap_err();
+        assert_eq!(error.to_string(), "simulated compositor failure");
+        STATE.with_borrow(|s| {
+            assert!(s.pending_frame.is_none());
+            assert!(s.drawing.marks().eq(&original));
+        });
+        let frame = || paint::Frame { width: 1, height: 1, pixels: vec![0x123456] };
+        let error = attempt_draft(
+            || Ok(frame()),
+            |_, _| Err(io::Error::other("simulated storage failure")),
+        ).unwrap_err();
+        assert_eq!(error.to_string(), "simulated storage failure");
+        attempt_draft(|| panic!("retry must not recapture a valid frame"), |path, cached| {
+            assert_eq!(path, folder.as_path());
+            assert_eq!((cached.width, cached.height, cached.pixels.as_slice()), (1, 1, &[0x123456][..]));
+            Ok(())
+        }).unwrap();
+        STATE.with_borrow_mut(|s| {
+            assert!(s.pending_frame.is_none());
+            assert!(s.drawing.marks().eq(&original));
+            s.draft_folder = None;
+            s.drawing = Drawing::default();
+        });
+    }
+
+    #[test]
     fn draft_retry_keeps_frame_and_drawing_without_recapture() {
         use std::fs;
         let root = std::env::temp_dir().join(format!(
@@ -1991,6 +2191,7 @@ mod recovery_tests {
     #[test]
     #[ignore = "isolated startup check; creates only hidden native windows"]
     fn startup_native_layers_remain_hidden() {
+        let _class_guard = RECOVERY_CLASS.lock().unwrap_or_else(|err| err.into_inner());
         unsafe {
             let instance = GetModuleHandleW(null_mut());
             let class = WNDCLASSW {
@@ -2009,22 +2210,22 @@ mod recovery_tests {
         }
     }
 
+    // Each test creates and destroys its own native window class and HWNDs.
+    static RECOVERY_CLASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
-    fn overlay_recovers_from_render_dim_focus_and_camera_failures() {
-        // SAFETY: The test owns these hidden GUI windows, registers no hotkey,
-        // and exercises the same handlers with injected API results.
+    fn veil_recovers_saved_dim_without_native_controls() {
+        let _class_guard = RECOVERY_CLASS.lock().unwrap_or_else(|err| err.into_inner());
+        // SAFETY: The fixture owns all HWNDs and keeps them hidden throughout.
         unsafe {
-            let instance = GetModuleHandleW(std::ptr::null());
+            let instance = GetModuleHandleW(null_mut());
             let class = WNDCLASSW {
                 hInstance: instance,
                 lpfnWndProc: Some(window_proc),
                 lpszClassName: CLASS,
                 ..Default::default()
             };
-            if RegisterClassW(&class) == 0 {
-                let err = GetLastError();
-                panic!("RegisterClassW(recovery): {err}");
-            }
+            assert_ne!(RegisterClassW(&class), 0, "{}", io::Error::last_os_error());
             let windows = Windows::create(instance, settings::DEFAULT).unwrap();
             for (hwnd, expected) in [
                 (windows.input.0, WDA_EXCLUDEFROMCAPTURE),
@@ -2061,7 +2262,7 @@ mod recovery_tests {
                         (muted, 30, 30, false)
                     )
                 });
-                assert_eq!(SendDlgItemMessageW(windows.panel.0, 10, WM_USER, 0, 0), 30);
+                assert!(GetWindow(windows.panel.0, GW_CHILD).is_null(), "native anchor must not contain controls");
                 assert_eq!(IsWindowVisible(windows.veil.0), 0);
             };
             assert!(restore_saved_veil(null_mut()).is_err());
@@ -2070,29 +2271,58 @@ mod recovery_tests {
             check_restore(false, settings::opacity(30));
             STATE.with_borrow_mut(|s| s.saved_dim = saved_before);
             restore_saved_veil(windows.veil.0).unwrap();
-            panel::check_document_pick(windows.input.0).unwrap();
-            panel::check_modal_draft(windows.input.0, windows.panel.0);
-            panel::verify_widgets(windows.panel.0);
-            paint::check_theme_pixels(
-                windows.panel.0,
-                windows.tip.0,
-                GetDlgItem(windows.panel.0, 11),
-            );
-            windows.layout_current_screen().unwrap();
+            // The GPUI slider's Preview changes the overlay without persisting.
+            preview_toolbar_dim(27);
+            let mut alpha = 0;
+            assert_ne!(GetLayeredWindowAttributes(windows.veil.0, null_mut(), &mut alpha, null_mut()), 0);
+            assert_eq!(alpha, settings::opacity(27));
+            STATE.with_borrow(|s| assert_eq!((s.applied_dim, s.saved_dim), (27, saved_before)));
+
+            // The GPUI Save route rejects a failed Win32 apply before persistence.
+            // Even if that route regresses, the running EXE cannot be used as a settings directory.
+            let blocked_settings = std::env::current_exe().unwrap();
+            assert!(blocked_settings.is_file());
+            let previous_settings = settings::TEST_DIR.replace(Some(blocked_settings));
+            TEST_ERRORS.replace(Some(Vec::new()));
+            STATE.with_borrow_mut(|s| s.veil = null_mut());
+            preview_toolbar_dim(31);
+            change_preferred_dim(31);
+            STATE.with_borrow_mut(|s| {
+                assert_eq!((s.applied_dim, s.saved_dim), (27, saved_before));
+                s.veil = windows.veil.0;
+            });
+            // With a live veil, a rejected save must restore the previously saved alpha.
+            change_preferred_dim(31);
+            settings::TEST_DIR.replace(previous_settings);
+            let errors = TEST_ERRORS.take().unwrap();
+            use crate::ui::startup_notice::Notice;
+            let language = settings_window::language();
+            assert_eq!(errors.len(), 2);
+            assert!(errors[0].starts_with(Notice::DimmingUnavailable.copy(language).0));
+            assert!(errors[1].starts_with(Notice::DimmingSave.copy(language).0));
+            assert_ne!(GetLayeredWindowAttributes(windows.veil.0, null_mut(), &mut alpha, null_mut()), 0);
+            assert_eq!(alpha, settings::opacity(saved_before));
+            STATE.with_borrow(|s| assert_eq!((s.applied_dim, s.saved_dim, s.veil_muted), (saved_before, saved_before, false)));
+            drop(windows);
+            assert_ne!(UnregisterClassW(CLASS, instance), 0);
+        }
+    }
+
+    #[test]
+    fn overlay_recovers_from_native_upload_failures_and_preserves_history() {
+        let _class_guard = RECOVERY_CLASS.lock().unwrap_or_else(|err| err.into_inner());
+        // SAFETY: Messages and appearance changes address only owned fixture HWNDs.
+        unsafe {
+            let instance = GetModuleHandleW(null_mut());
+            let class = WNDCLASSW {
+                hInstance: instance,
+                lpfnWndProc: Some(window_proc),
+                lpszClassName: CLASS,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0, "{}", io::Error::last_os_error());
+            let windows = Windows::create(instance, settings::DEFAULT).unwrap();
             let failure = || Err(io::Error::other("injected Win32 failure"));
-            STATE.with_borrow_mut(|s| s.applied_dim = 14);
-            assert_eq!(
-                panel::test_dim_result(windows.panel.0, 27, failure()),
-                (false, 14)
-            );
-            assert_eq!(
-                panel::test_dim_result(windows.panel.0, 27, Ok(())),
-                (true, 27)
-            );
-            assert_eq!(
-                panel::test_dim_result(windows.panel.0, 40, failure()),
-                (false, 27)
-            );
 
             let marks = windows.marks.0;
             STATE.with_borrow_mut(|s| s.active = true);
@@ -2124,43 +2354,17 @@ mod recovery_tests {
 
             let (input, panel, tip) = (windows.input.0, windows.panel.0, windows.tip.0);
             STATE.with_borrow_mut(|s| s.active = true);
-            panel::assert_palette_dispatch_and_close(panel, input);
-            STATE.with_borrow_mut(|s| s.active = true);
-            panel::assert_palette_selection_preserves_history(input);
-            STATE.with_borrow_mut(|s| s.active = true);
-            panel::assert_shape_menu_preserves_figure_history(panel);
-            panel::assert_style_commands_preserve_marks(panel);
-            show_focus_hint(tip);
-            let mut text = [0; 64];
-            let len = GetWindowTextW(tip, text.as_mut_ptr(), text.len() as i32);
-            assert!(String::from_utf16_lossy(&text[..len as usize]).contains(OPEN_LABEL));
-            assert_ne!(IsWindowVisible(tip), 0);
-            update_tip(input, panel, tip);
-            assert_ne!(IsWindowVisible(tip), 0);
-
-            with_camera_notice(|| {
-                assert_eq!(IsWindowEnabled(input), 0);
-                false
-            });
+            // The GPUI notice owns the modal action in production. Here only
+            // the host state and request deferral are driven on fixture HWNDs.
+            let session = ink_windows::session();
+            STATE.with_borrow_mut(|s| s.camera_notice = true);
+            finish_capture_notice(session, false);
             assert!(STATE.with_borrow(|s| s.active && !s.camera_notice));
-            assert_ne!(IsWindowEnabled(input), 0);
-            assert_ne!(IsWindowVisible(tip), 0);
-            with_camera_notice(|| {
-                assert_eq!(IsWindowEnabled(input), 0);
-                assert_eq!(IsWindowVisible(tip), 0);
-                SendMessageW(input, WM_LBUTTONDOWN, 0, 0);
-                SendMessageW(input, WM_MOUSEMOVE, 0, 1);
-                SendMessageW(input, WM_LBUTTONUP, 0, 1);
-                assert_eq!(STATE.with_borrow(|s| s.drawing.marks().count()), 0);
-                assert!(request_overlay_close(input));
-                assert!(STATE.with_borrow(|s| s.active));
-                false
-            });
-            assert!(!STATE.with_borrow(|s| s.active || s.focus_hint || s.camera_notice));
-            STATE.with_borrow_mut(|s| s.active = true);
-            with_camera_notice(|| true);
-            assert!(!STATE.with_borrow(|s| s.active));
-            assert_ne!(IsWindowEnabled(input), 0);
+            STATE.with_borrow_mut(|s| s.camera_notice = true);
+            assert!(request_overlay_close(input));
+            assert!(STATE.with_borrow(|s| s.active));
+            finish_capture_notice(session, false);
+            assert!(!STATE.with_borrow(|s| s.active || s.camera_notice));
             assert_eq!(IsWindowVisible(tip), 0);
             assert_eq!(IsWindowVisible(panel), 0);
 
@@ -2399,31 +2603,10 @@ mod recovery_tests {
 
             let manual = [12, 34, 56];
             select_ink(InkSelection::Custom(manual));
-            // Hidden children retain pending updates even after validation.
-            // Show a separate, fully transparent panel without activating it.
-            let probe = OwnedWindow::new(
-                instance,
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
-                null_mut(),
-                false,
-                (0, 0, panel::WIDTH, panel::HEIGHT),
-            )
-            .unwrap();
-            panel::create(probe.0, instance, settings::DEFAULT).unwrap();
-            assert_ne!(SetLayeredWindowAttributes(probe.0, 0, 0, LWA_ALPHA), 0);
-            let previously_active = GetActiveWindow();
-            ShowWindow(probe.0, SW_SHOWNOACTIVATE);
-            assert_ne!(IsWindowVisible(probe.0), 0);
-            assert_eq!(GetActiveWindow(), previously_active);
-            STATE.with_borrow_mut(|s| s.panel = probe.0);
             for message in [WM_SETTINGCHANGE, WM_THEMECHANGED, WM_SYSCOLORCHANGE] {
-                panel::assert_theme_notification_invalidates_samples(probe.0, || {
-                    SendMessageW(host.0, message, 0, 0);
-                });
+                SendMessageW(host.0, message, 0, 0);
                 assert_eq!(STATE.with_borrow(|s| s.style.rgb), manual);
             }
-            STATE.with_borrow_mut(|s| s.panel = panel);
-            drop(probe);
             select_ink(InkSelection::Automatic);
 
             // Settings lifecycle now runs through the GPUI surface, not this native fixture.

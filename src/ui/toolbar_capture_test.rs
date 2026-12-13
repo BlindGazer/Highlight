@@ -65,7 +65,7 @@ impl Capture {
             })
         }
     }
-    fn sample(&self, b: bool) -> Result<bool> {
+    fn sample(&self, b: bool, trace_pixels: bool) -> Result<bool> {
         unsafe {
             let frame = match self.pool.TryGetNextFrame() {
                 Ok(f) => f,
@@ -89,8 +89,8 @@ impl Capture {
             self.ctx
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
             // WGC reports compositor pixels; GPUI can report virtualized 96-DPI units.
-            let scale = sz.Width as f32 / 390.;
-            let x0 = sz.Width / 2 - (159. * scale).round() as i32;
+            let scale = sz.Width as f32 / TOOLBAR_WIDTH as f32;
+            let x0 = (23. * scale).round() as i32;
             let x1 = x0 + (40. * scale).round() as i32;
             let mut found = 0;
             let x2 = x1 + (40. * scale).round() as i32; // Rectangle: never selected in this test.
@@ -109,7 +109,7 @@ impl Capture {
                     } else {
                         (pixel(x0), pixel(x1))
                     };
-                    if y == sz.Height / 2 - (13. * scale) as i32 {
+                    if trace_pixels && y == sz.Height / 2 - (13. * scale) as i32 {
                         eprintln!(
                             "WGC {}x{} scale={scale} x={x0},{x1} y={y} pen_marker={:06x?}",
                             sz.Width,
@@ -117,9 +117,14 @@ impl Capture {
                             (pixel(x0), pixel(x1))
                         );
                     }
-                    if pixel(x2) == pair.1
-                        && matches!(pair, (0xe1effd, 0xffffff) | (0x163a56, 0x2b2b2b))
-                    {
+                    // Hover is allowed on the unselected button, but neither
+                    // it nor the control may have the selected fill.
+                    let normal = match pair.0 {
+                        0xe1effd => Some([0xffffff, 0xededed]),
+                        0x163a56 => Some([0x2b2b2b, 0x3b3b3b]),
+                        _ => None,
+                    };
+                    if normal.is_some_and(|colors| colors.contains(&pair.1) && colors.contains(&pixel(x2))) {
                         found += 1;
                     }
                 }
@@ -154,9 +159,9 @@ fn compare_icons(w: i32, h: i32, scale: f32, pixel: impl Fn(u32, u32) -> u32) {
     static REFERENCE: OnceLock<Vec<u8>> = OnceLock::new();
     let masks=REFERENCE.get_or_init(|| {
         let cmd=r#"$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing; $b=[Drawing.Bitmap]::new($env:HIGHLIGHT_ICON_REFERENCE); try { foreach($cx in 612,652,692,732,781,821,861,901,950){for($y=784;$y -lt 808;$y++){for($x=$cx-12;$x -lt $cx+12;$x++){ $p=$b.GetPixel($x,$y); if([Math]::Max([int]$p.R,[Math]::Max([int]$p.G,[int]$p.B)) -gt 125){[Console]::Write('1')}else{[Console]::Write('0')} }}} }finally{$b.Dispose()}"#;
-        let output=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",cmd]).env("HIGHLIGHT_ICON_REFERENCE",concat!(env!("CARGO_MANIFEST_DIR"),"/docs/design/3.4-r3/comparison.png")).output().unwrap();assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));assert_eq!(output.stdout.len(),9*576);output.stdout
+        let output=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",cmd]).env("HIGHLIGHT_ICON_REFERENCE",concat!(env!("CARGO_MANIFEST_DIR"),"/docs/design/comparison.png")).output().unwrap();assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));assert_eq!(output.stdout.len(),9*576);output.stdout
     });
-    for (i, offset) in [-165, -125, -85, -45, 0, 40, 80, 120, 165]
+    for (i, offset) in [-169, -129, -89, -49, 0, 40, 80, 120, 169]
         .into_iter()
         .enumerate()
     {
@@ -235,8 +240,25 @@ fn step(
     start: Instant,
     out: Outcome,
 ) {
-    w.on_next_frame(move |w, cx| match cap.sample(phase == 1) {
+    w.on_next_frame(move |w, cx| match cap.sample(phase == 1, true) {
         Ok(true) => {
+            if phase == 0 {
+                let edges = v.update(cx, |toolbar, _| {
+                    toolbar.bounds.each_ref().map(|slot| slot.lock().unwrap().unwrap().edges)
+                });
+                let scale = f64::from(w.scale_factor());
+                let dip = |px: f64| (px / scale).round() as i32;
+                let margins = [dip(edges[0][0]) - 1, TOOLBAR_WIDTH - dip(edges[8][2]) - 1,
+                    dip(edges[0][1]) - 1, TOOLBAR_HEIGHT - dip(edges[0][3]) - 1];
+                assert_eq!(margins, [4; 4]);
+                for (index, [left, top, right, bottom]) in edges.into_iter().enumerate() {
+                    assert_eq!([dip(right - left), dip(bottom - top)], [36; 2]);
+                    if index > 0 {
+                        assert_eq!(dip(left - edges[index - 1][2]), if matches!(index, 4 | 8) { 13 } else { 4 });
+                    }
+                }
+                eprintln!("Toolbar inner L/R/T/B: {margins:?} DIP");
+            }
             eprintln!("WGC matching selected/background pixels phase {phase}");
             *out.borrow_mut() = Ok(phase + 1);
             if phase == 2 {
@@ -260,6 +282,102 @@ fn step(
     });
     w.refresh();
 }
+// Read WGC on a background timer's foreground continuation. Unlike the
+// layout probe, polling neither requests nor waits on a GPUI paint callback.
+async fn wait_for_selection(cap: &Capture, cx: &gpui::AsyncApp, marker: bool) -> Result<Option<Duration>> {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(3) {
+        if cap.sample(marker, false)? {
+            return Ok(Some(start.elapsed()));
+        }
+        cx.background_executor().timer(Duration::from_millis(8)).await;
+    }
+    Ok(None)
+}
+
+#[test]
+#[ignore = "captures a synthetic toolbar; does not send system input"]
+fn wgc_toolbar_selection_without_forced_refresh() {
+    let state = Rc::new(RefCell::new(None));
+    let output = state.clone();
+    let suppress_notify = std::env::var_os("HIGHLIGHT_TEST_TOOLBAR_SUPPRESS_NOTIFY").is_some();
+    gpui::Application::new().with_assets(crate::ui::Icons).run(move |cx| {
+        cx.open_window(
+            gpui::WindowOptions {
+                titlebar: None,
+                window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+                    None, gpui::size(px(TOOLBAR_WIDTH as f32), px(TOOLBAR_HEIGHT as f32)), cx,
+                ))),
+                ..Default::default()
+            },
+            move |w, cx| {
+                let dispatched = Rc::new(RefCell::new(Vec::new()));
+                let recorded = dispatched.clone();
+                let toolbar = cx.new(|cx| Toolbar::new(
+                    Language(false),
+                    ToolbarState { tool: Pen, width: 4, color: 0, dim_enabled: true, expanded: None },
+                    |_| None,
+                    |_| {},
+                    move |action, source| recorded.borrow_mut().push((action, source)),
+                    cx,
+                ));
+                let view = toolbar.clone();
+                w.on_next_frame(move |w, cx| {
+                    let RawWindowHandle::Win32(raw) = w.window_handle().unwrap().as_raw() else { unreachable!() };
+                    let hwnd = HWND(raw.hwnd.get() as _);
+                    cx.spawn(async move |cx| {
+                        let check = async {
+                            let cap = Capture::new(hwnd).map_err(|e| format!("capture: {e}"))?;
+                            let observe = |actual: Option<Duration>, expected| {
+                                if actual.is_some() == expected { Ok(()) }
+                                else { Err(format!("selected fill expected={expected}, observed={actual:?}")) }
+                            };
+                            observe(wait_for_selection(&cap, cx, false).await.map_err(|e| e.to_string())?, true)?;
+                            cx.update(|cx| view.update(cx, |v, cx| {
+                                if suppress_notify {
+                                    v.state.activate(Marker);
+                                } else {
+                                    v.invoke(Action::Activate(Marker), InputSource::Keyboard, cx);
+                                }
+                            })).map_err(|e| e.to_string())?;
+                            let marker = wait_for_selection(&cap, cx, true).await.map_err(|e| e.to_string())?;
+                            observe(marker, !suppress_notify)?;
+                            eprintln!("toolbar marker without refresh: {marker:?}; suppressed notify={suppress_notify}");
+                            if suppress_notify {
+                                assert!(dispatched.borrow().is_empty());
+                                // The same capture must observe the pending state once
+                                // notified, so a stalled capture cannot pass the control.
+                                cx.update(|cx| view.update(cx, |_, cx| cx.notify()))
+                                    .map_err(|e| e.to_string())?;
+                                let resumed = wait_for_selection(&cap, cx, true).await.map_err(|e| e.to_string())?;
+                                observe(resumed, true)?;
+                                eprintln!("toolbar marker after restoring notify: {resumed:?}");
+                                return Ok::<_, String>(());
+                            }
+                            cx.update(|cx| view.update(cx, |v, cx| {
+                                v.invoke(Action::Activate(Pen), InputSource::Keyboard, cx);
+                            })).map_err(|e| e.to_string())?;
+                            let pen = wait_for_selection(&cap, cx, false).await.map_err(|e| e.to_string())?;
+                            observe(pen, true)?;
+                            let actions = dispatched.borrow();
+                            assert!(matches!(actions.as_slice(), [
+                                (Action::Activate(Marker), InputSource::Keyboard),
+                                (Action::Activate(Pen), InputSource::Keyboard),
+                            ]));
+                            eprintln!("toolbar pen without refresh: {pen:?}");
+                            Ok(())
+                        }.await;
+                        *output.borrow_mut() = Some(check);
+                        let _ = cx.update(|cx| cx.quit());
+                    }).detach();
+                });
+                toolbar
+            },
+        ).unwrap();
+    });
+    assert_eq!(state.borrow().as_ref(), Some(&Ok(())));
+}
+
 #[test]
 #[ignore = "opens a synthetic toolbar window"]
 fn wgc_toolbar_aba() {
@@ -273,7 +391,7 @@ fn wgc_toolbar_aba() {
                     titlebar: None,
                     window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
                         None,
-                        gpui::size(px(390.), px(48.)),
+                        gpui::size(px(TOOLBAR_WIDTH as f32), px(TOOLBAR_HEIGHT as f32)),
                         cx,
                     ))),
                     ..Default::default()
@@ -289,7 +407,11 @@ fn wgc_toolbar_aba() {
                                 dim_enabled: true,
                                 expanded: None,
                             },
-                            |_| None,
+                            |w| {
+                                let size = w.viewport_size();
+                                let scale = f64::from(w.scale_factor());
+                                Some([size.width, size.height].map(|value| f64::from(f32::from(value)) * scale))
+                            },
                             |_| {},
                             |_, _| {},
                             cx,
@@ -301,7 +423,8 @@ fn wgc_toolbar_aba() {
                         else {
                             unreachable!()
                         };
-                        match Capture::new(HWND(raw.hwnd.get() as _)) {
+                        let hwnd = HWND(raw.hwnd.get() as _);
+                        match Capture::new(hwnd) {
                             Ok(cap) => step(w, probe, Rc::new(cap), 0, Instant::now(), out),
                             Err(e) => {
                                 *out.borrow_mut() = Err(format!("WGC initialization: {e:?}"));

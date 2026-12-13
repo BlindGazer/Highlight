@@ -7,6 +7,10 @@ use gpui::{
 
 use super::automation_geometry::{AutomationBounds, AutomationClientSize, automation_geometry};
 
+#[path = "settings_capture.rs"]
+mod capture;
+pub(crate) use capture::{CaptureCard, CaptureSnapshot};
+
 #[derive(Clone, Copy)]
 pub(crate) struct Language(pub(crate) bool);
 
@@ -15,6 +19,10 @@ impl Language {
         if self.0 { ru } else { en }
     }
 }
+
+#[cfg(test)]
+#[path = "gallery_resize_test.rs"]
+mod gallery_resize_test;
 
 pub(crate) struct DraftTile {
     pub(crate) path: PathBuf,
@@ -25,6 +33,7 @@ pub(crate) enum SettingsCommand {
     Disable,
     Open(PathBuf),
     Clear(PathBuf, Vec<PathBuf>),
+    Capture(bool),
 }
 #[derive(Clone, Copy)]
 enum Operation {
@@ -47,6 +56,17 @@ fn columns(width: f32) -> usize {
     } else {
         3
     }
+}
+
+fn tile_layout(viewport: f32) -> (usize, f32) {
+    let width = (viewport - 34.).max(1.);
+    let cols = columns(width);
+    (cols, (width - 8. * (cols - 1) as f32) / cols as f32)
+}
+
+pub(crate) fn preview_pixels(viewport: f32, dpi_scale: f32) -> [u32; 2] {
+    let width = (tile_layout(viewport).1 - 10.).max(1.) * dpi_scale;
+    [width.round().max(1.) as u32, (width * 9. / 16.).ceil().max(1.) as u32]
 }
 
 pub(crate) enum DraftFolder {
@@ -199,6 +219,7 @@ pub(crate) struct Settings {
     confirm: FocusHandle,
     tiles: Vec<FocusHandle>,
     confirmation: Option<(PathBuf, Vec<PathBuf>)>,
+    reveal_confirmation_focus: bool,
     operation: Operation,
     choose: FocusHandle,
     disable: FocusHandle,
@@ -209,6 +230,7 @@ pub(crate) struct Settings {
     choose_bounds: AutomationBounds,
     disable_bounds: AutomationBounds,
     trash_bounds: AutomationBounds,
+    pub(crate) capture: Option<CaptureCard>,
 }
 
 impl Settings {
@@ -230,6 +252,7 @@ impl Settings {
             confirm: cx.focus_handle(),
             tiles: Self::handles(&folder, cx),
             confirmation: None,
+            reveal_confirmation_focus: false,
             operation: Operation::Folder,
             language,
             folder,
@@ -244,6 +267,7 @@ impl Settings {
             choose_bounds: Default::default(),
             disable_bounds: Default::default(),
             trash_bounds: Default::default(),
+            capture: None,
         }
     }
 
@@ -274,6 +298,7 @@ impl Settings {
                 window.focus(&self.choose);
             }
             self.confirmation = None;
+            self.reveal_confirmation_focus = false;
             self.tiles = Self::handles(&folder, cx);
         }
         self.folder = folder;
@@ -343,7 +368,47 @@ impl Settings {
         )
     }
     fn publish_automation(&self, window: &Window) {
+        if let Some(card) = &self.capture {
+            card.snapshot(self.language, window, self.confirmation.is_none(), self.busy);
+        }
         (self.update_automation)(self.automation_buttons(window));
+    }
+
+    pub(crate) fn sync_capture(&mut self, state: (bool, bool, Option<bool>), result: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if result { self.busy = false; }
+        if let Some(card) = &mut self.capture {
+            card.sync(state, result, window);
+            if result || state.2.is_some() {
+                let scroll = self.scroll.clone();
+                // A reopened window has no scroll extent until its first layout.
+                window.on_next_frame(move |window, _| {
+                    scroll.scroll_to_bottom();
+                    window.refresh();
+                });
+            }
+            self.publish_automation(window);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn capture_request(&mut self, retry: bool, window: &Window, cx: &mut Context<Self>) {
+        if self.confirmation.is_none()
+            && let Some(command) = self.capture.as_ref().and_then(|card| card.command(retry))
+        {
+            self.submit(command, window, cx);
+        }
+    }
+
+    pub(crate) fn focus_capture(&self, retry: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.busy || self.confirmation.is_some() { return false; }
+        let Some(focus) = self.capture.as_ref().and_then(|card| card.focus_target(retry)) else {
+            return false;
+        };
+        window.focus(focus);
+        self.scroll.scroll_to_bottom();
+        self.publish_automation(window);
+        cx.notify();
+        focus.is_focused(window)
     }
 
     pub(crate) fn focus_folder_command(
@@ -381,7 +446,8 @@ impl Settings {
             FolderCommand::Disable => SettingsCommand::Disable,
             FolderCommand::RequestClear => {
                 self.confirmation = self.folder.snapshot();
-                window.focus(&self.cancel);
+                self.scroll.scroll_to_item(0);
+                self.focus_confirmation(false, window, cx);
                 self.publish_automation(window);
                 cx.notify();
                 return;
@@ -409,11 +475,107 @@ impl Settings {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn fixture_confirmation_focus(&self, window: &Window) -> Option<(bool, bool)> {
+        self.confirmation.as_ref().map(|_| (self.cancel.is_focused(window), self.confirm.is_focused(window)))
+    }
+
+    fn focus_confirmation(&mut self, delete: bool, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(if delete { &self.confirm } else { &self.cancel });
+        self.reveal_confirmation_focus = true;
+        cx.notify();
+    }
+
+    fn confirmation_card(&self, folder: &std::path::Path, paths: &[PathBuf], colors: Colors,
+        window: &Window, cx: &mut Context<Self>, reveal: bool) -> Div {
+        let text = |ru, en| self.language.text(ru, en);
+        let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+        let focus_color = if colors.contrast { colors.ink } else { rgb(if dark { 0xffffff } else { 0x111111 }).into() };
+        let actions = div().flex().flex_wrap().justify_end().gap(px(6.)).children([
+            (true, "confirm", text("Удалить", "Delete"), &self.confirm),
+            (false, "cancel", text("Отмена", "Cancel"), &self.cancel),
+        ].into_iter().map(|(yes, id, label, focus)| {
+            div().id(id).track_focus(focus).relative().flex_none()
+                .px(px(9.)).py(px(4.)).text_size(px(12.))
+                .rounded(px(5.)).border_1().border_color(colors.stroke).bg(colors.card)
+                .hover(move |style| style.bg(colors.hover))
+                .active(move |style| if colors.contrast { style.border_dashed() } else { style.bg(colors.pressed) })
+                .when(focus.is_focused(window), |button| button.child(div().absolute()
+                    .top(px(-1.)).right(px(-1.)).bottom(px(-1.)).left(px(-1.))
+                    .rounded(px(5.)).border_2().border_color(focus_color)))
+                .child(label)
+                .on_click(cx.listener(move |view, event, w, cx| {
+                    if matches!(event, gpui::ClickEvent::Mouse(_)) { view.answer(yes, w, cx); }
+                }))
+        }));
+        #[cfg(test)]
+        let buttons = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let actions = if reveal || cfg!(test) {
+            let scroll = self.scroll.clone();
+            let (confirm, cancel) = (self.confirm.clone(), self.cancel.clone());
+            #[cfg(test)]
+            let measured = buttons.clone();
+            actions.on_children_prepainted(move |bounds, window, _| {
+                if reveal {
+                    let target = if confirm.is_focused(window) { Some((0, &confirm)) }
+                        else if cancel.is_focused(window) { Some((1, &cancel)) } else { None };
+                    if let Some((index, focus)) = target && let Some(button) = bounds.get(index) {
+                        let clip = window.content_mask().bounds;
+                        let shift = if button.size.height > clip.size.height || button.top() < clip.top() {
+                            clip.top() - button.top()
+                        } else if button.bottom() > clip.bottom() {
+                            clip.bottom() - button.bottom()
+                        } else { px(0.) };
+                        let current = scroll.offset();
+                        let y = (current.y + shift).max(-scroll.max_offset().height).min(px(0.));
+                        if shift != px(0.) && y != current.y {
+                            let (scroll, focus) = (scroll.clone(), focus.clone());
+                            window.on_next_frame(move |window, _| {
+                                // Ignore a dismissed dialog, changed focus or intervening manual scroll.
+                                if focus.is_focused(window) && scroll.offset() == current {
+                                    scroll.set_offset(gpui::point(current.x, y));
+                                    window.refresh();
+                                }
+                            });
+                        }
+                    }
+                }
+                #[cfg(test)]
+                { measured.replace(bounds); }
+            })
+        } else { actions };
+        let card = div().flex().flex_col().flex_none().min_w_0().gap(px(6.))
+            .rounded(px(8.)).border_1().border_color(colors.stroke).bg(colors.card).p(px(11.))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(text("Удалить все черновики?", "Delete all drafts?")))
+            .children(confirmation_rows(self.language, folder, paths).map(|row| {
+                div().min_w_0().whitespace_normal().child(row)
+            }))
+            .child(actions);
+        #[cfg(test)]
+        {
+            let rows = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let inner = rows.clone();
+            let card = card.on_children_prepainted(move |bounds, _, _| { inner.replace(bounds); });
+            let (cancel, confirm) = (self.cancel.clone(), self.confirm.clone());
+            return div().flex_none().child(card).on_children_prepainted(move |bounds, window, _| {
+                if let [card] = bounds.as_slice() {
+                    CONFIRMATION_LAYOUT.replace(Some(ConfirmationLayout {
+                        card: *card, rows: rows.borrow().clone(), buttons: buttons.borrow().clone(),
+                        clip: window.content_mask().bounds, focus: (cancel.is_focused(window), confirm.is_focused(window)),
+                    }));
+                }
+            });
+        }
+        #[cfg(not(test))]
+        card
+    }
+
     fn row_offset(&self) -> usize {
         3 + usize::from(self.error.is_some())
     }
     fn answer(&mut self, yes: bool, w: &mut Window, cx: &mut Context<Self>) {
         let command = resolve_confirmation(&mut self.confirmation, yes);
+        self.reveal_confirmation_focus = false;
         w.focus(&self.trash);
         if let Some(command) = command {
             self.submit(command, w, cx);
@@ -561,6 +723,28 @@ fn path_label(path: &std::path::Path) -> String {
 }
 
 #[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct ConfirmationLayout {
+    pub rows: Vec<gpui::Bounds<gpui::Pixels>>,
+    pub buttons: Vec<gpui::Bounds<gpui::Pixels>>,
+    pub card: gpui::Bounds<gpui::Pixels>,
+    pub clip: gpui::Bounds<gpui::Pixels>,
+    pub focus: (bool, bool),
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CONFIRMATION_LAYOUT: std::cell::RefCell<Option<ConfirmationLayout>> = const { std::cell::RefCell::new(None) };
+}
+
+fn confirmation_rows(language: Language, folder: &std::path::Path, paths: &[PathBuf]) -> [String; 2] {
+    [
+        format!("{} {}", language.text("Папка:", "Folder:"), path_label(folder)),
+        format!("{}: {}", language.text("Количество черновиков", "Draft count"), paths.len()),
+    ]
+}
+
+#[cfg(test)]
 #[test]
 fn draft_path_label_preserves_unicode_and_long_components() {
     let original = format!("C:\\Черновики\\e\u{0301}\\{}", "д".repeat(180));
@@ -571,6 +755,7 @@ impl Render for Settings {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.publish_automation(window);
         let language = self.language;
+        let reveal_confirmation_focus = std::mem::take(&mut self.reveal_confirmation_focus);
         let text = |ru, en| language.text(ru, en);
         let mut colors = Colors::standard(window.appearance());
         if let Some(c) = cx.try_global::<super::contrast::Contrast>() {
@@ -681,9 +866,9 @@ impl Render for Settings {
                     ),
             );
 
-        let width = (f32::from(window.viewport_size().width) - 34.).max(1.);
-        let cols = columns(width);
-        let tile_width = (width - 8. * (cols - 1) as f32) / cols as f32;
+        let (cols, tile_width) = tile_layout(window.viewport_size().width.into());
+        let capture_card = self.capture.as_ref().filter(|_| self.confirmation.is_none())
+            .map(|card| card.render(self.language, colors, self.automation_client_size, cx, window));
         let rows = self
             .folder
             .tiles()
@@ -697,8 +882,14 @@ impl Render for Settings {
                     .children(tiles.iter().enumerate().map(|(col, t)| {
                         let index = row * cols + col;
                         let path = t.path.clone();
-                        div()
-                            .id(("draft", index))
+                        let tile = div();
+                        #[cfg(test)]
+                        let tile = tile.on_children_prepainted(|children, w, _| {
+                            if let Some(image) = children.first() {
+                                gallery_resize_test::TEST_TILE.set(Some(([image.size.width, image.size.height].map(|v| (f32::from(v)*w.scale_factor()).ceil() as u32), f32::from(w.viewport_size().width))));
+                            }
+                        });
+                        tile.id(("draft", index))
                             .track_focus(&self.tiles[index])
                             .flex_none()
                             .flex()
@@ -751,7 +942,7 @@ impl Render for Settings {
                 }
                 if view.confirmation.is_some() {
                     match key.key.as_str() {
-                        "tab" => window.focus(if view.cancel.is_focused(window) { &view.confirm } else { &view.cancel }),
+                        "tab" => view.focus_confirmation(view.cancel.is_focused(window), window, cx),
                         "escape" => view.answer(false,window,cx),
                         "enter" | "space" if !event.is_held => view.answer(view.confirm.is_focused(window),window,cx),
                         _ => return,
@@ -763,9 +954,22 @@ impl Render for Settings {
                         window.focus_next();
                     }
                     view.publish_automation(window);
+                    if view.capture.as_ref().and_then(|c| c.active_focus(window)).is_some() {
+                        view.scroll.scroll_to_bottom();
+                        cx.notify();
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
                     if let Some(i) = view.tiles.iter().position(|h| h.is_focused(window)) {view.scroll.scroll_to_item(view.row_offset() + i / columns(f32::from(window.viewport_size().width)-34.));} else { view.scroll.scroll_to_item(1); }
                     cx.notify();
                 } else if matches!(key.key.as_str(), "enter" | "space") {
+                    if let Some(retry) = view.capture.as_ref().and_then(|c| c.active_focus(window)) {
+                        if !event.is_held { view.capture_request(retry, window, cx); }
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        return;
+                    }
                     let command = if view.choose.is_focused(window) {
                         FolderCommand::Choose
                     } else if view.disable.is_focused(window) {
@@ -840,8 +1044,8 @@ impl Render for Settings {
                     .gap(px(8.))
                     .px(px(17.))
                     .py(px(15.))
-                    .when(self.confirmation.is_none(), |content| content
-                    .child(section(text("Черновики", "Drafts")))
+                    .when(self.confirmation.is_none(), |content| {
+                    let content = content.child(section(text("Черновики", "Drafts")))
                     .child(card)
                     .when_some(self.error, |e, kind| {
                         e.child(notice(
@@ -914,10 +1118,14 @@ impl Render for Settings {
                             ))
                         },
                     )
-                    .children(rows))
-                    .when_some(self.confirmation.as_ref(), |e,(folder,paths)| e.child(section(text("Удалить все черновики?", "Delete all drafts?")))
-                        .child(format!("{}: {}",text("Черновиков", "Drafts"),paths.len())).child(format!("{} {}",text("Папка:","Folder:"),path_label(folder)))
-                        .child(div().flex().gap(px(8.)).children([(true,"confirm",text("Удалить","Delete"),&self.confirm),(false,"cancel",text("Отмена","Cancel"),&self.cancel)].into_iter().map(|(yes,id,label,focus)|div().id(id).track_focus(focus).border_1().rounded(px(4.)).px(px(8.)).bg(colors.card).border_color(colors.stroke).focus(move |e|e.border_color(colors.ink)).hover(move |e|e.bg(colors.hover)).child(label).on_click(cx.listener(move |v,event,w,cx|if matches!(event,gpui::ClickEvent::Mouse(_)){v.answer(yes,w,cx)}))))))
+                    .children(rows);
+                    // Together with the content's 8-DIP gap, this gives K its 12-DIP spacing.
+                    if let Some(card) = capture_card { return content.child(card.mt(px(4.))); }
+                    content
+                    })
+                    .when_some(self.confirmation.as_ref(), |content, (folder, paths)| {
+                        content.child(self.confirmation_card(folder, paths, colors, window, cx, reveal_confirmation_focus))
+                    })
             )
     }
 }
@@ -940,6 +1148,20 @@ impl Render for TrashTooltip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn confirmation_render_rows_keep_path_first_and_full_count_label_in_both_languages() {
+        let folder = PathBuf::from(r"C:\Neutral\Черновики");
+        let paths = [folder.join("first.bmp"), folder.join("second.bmp")];
+        for (language, expected) in [
+            (Language(true), [r"Папка: C:\Neutral\Черновики", "Количество черновиков: 2"]),
+            (Language(false), [r"Folder: C:\Neutral\Черновики", "Draft count: 2"]),
+        ] {
+            let [path_row, count_row] = confirmation_rows(language, &folder, &paths);
+            assert_eq!(path_row, expected[0], "first row must contain the full folder path");
+            assert_eq!(count_row, expected[1], "second row must contain the full label and snapshot count");
+        }
+    }
 
     #[test]
     fn cancel_consumes_without_dispatch_and_delete_requires_a_fresh_snapshot() {

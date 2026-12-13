@@ -112,7 +112,7 @@ fn commands_and_icons_stay_in_order_in_both_languages() {
     assert_eq!((palette_ru.command, palette_en.command), (Command::Palette, Command::Palette));
     assert_eq!((shape_ru.icon, shape_en.icon), ("shape-style.svg", "shape-style.svg"));
     assert_eq!((palette_ru.icon, palette_en.icon), ("color.svg", "color.svg"));
-    let dictionary = include_str!("../../docs/design/3.4-r3/copy.md");
+    let dictionary = include_str!("../../docs/design/copy.md");
     for (ru, en, approved) in [
         (shape_ru, shape_en, "| Контур и заливка фигуры | Shape outline and fill |"),
         (palette_ru, palette_en, "| Цвет | Color |"),

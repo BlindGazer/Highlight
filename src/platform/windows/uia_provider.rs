@@ -19,6 +19,7 @@ use windows::{
     core::{HRESULT, IUnknown, IUnknownImpl, IUnknown_Vtbl, Interface, Result, implement},
 };
 use windows_core::interface;
+use windows::Win32::UI::Accessibility::{IToggleProvider, IToggleProvider_Impl, ToggleState, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId};
 
 use super::{
     uia_fragment::{FragmentAbi, FragmentAbi_Impl, FragmentRootAbi, FragmentRootAbi_Impl},
@@ -52,14 +53,50 @@ impl Items {
             Self::Tray(..) => &SettingsNode::TRAY_CHILDREN,
             Self::Ink { .. } | Self::Buttons(..) => &[],
         };
-        fixed.iter().copied().chain(SettingsNode::ink_children(self.ink_len()))
+        fixed.iter().copied().chain(self.dynamic_nodes())
+    }
+
+    fn dynamic_nodes(&self) -> Vec<SettingsNode> {
+        if let Self::Settings(snapshot) = self {
+            return snapshot.lock().ok().and_then(|items| items.as_ref().map(|items|
+                (0..3).map(SettingsNode::Capture).filter(|&node| items.properties(node, false).is_some()).collect()
+            )).unwrap_or_default();
+        }
+        if let Self::Buttons(snapshot, _) = self {
+            return snapshot.lock().ok().and_then(|items| items.as_ref().map(|items| {
+                items.iter().map(|item| SettingsNode::InkItem(item.button as u8)).collect()
+            })).unwrap_or_default();
+        }
+        SettingsNode::ink_children(self.ink_len()).collect()
     }
 
     fn navigate(&self, node: SettingsNode, direction: NavigateDirection) -> Option<SettingsNode> {
         match self {
-            Self::Settings(_) => node.navigate(direction),
+            Self::Settings(_) => {
+                {
+                    let nodes: Vec<_> = self.nodes().collect();
+                    if nodes.len() > 3 {
+                        let index = if node == SettingsNode::Root { node }
+                            else { SettingsNode::InkItem(nodes.iter().position(|&item| item == node)? as u8) };
+                        return match index.navigate_ink(nodes.len(), direction)? {
+                            SettingsNode::InkItem(index) => nodes.get(usize::from(index)).copied(),
+                            parent => Some(parent),
+                        };
+                    }
+                }
+                node.navigate(direction)
+            },
             Self::Tray(..) => node.navigate_tray(direction),
-            Self::Ink { .. } | Self::Buttons(..) => node.navigate_ink(self.ink_len(), direction),
+            Self::Ink { .. } => node.navigate_ink(self.ink_len(), direction),
+            Self::Buttons(..) => {
+                let nodes = self.dynamic_nodes();
+                let index = if node == SettingsNode::Root { node }
+                    else { SettingsNode::InkItem(nodes.iter().position(|&item| item == node)? as u8) };
+                match index.navigate_ink(nodes.len(), direction)? {
+                    SettingsNode::InkItem(index) => nodes.get(usize::from(index)).copied(),
+                    parent => Some(parent),
+                }
+            }
         }
     }
 
@@ -79,7 +116,7 @@ impl Items {
 
     fn button(&self, node: SettingsNode) -> Option<crate::ui::toolbar::ToolbarItem> {
         let (Self::Buttons(snapshot, _), SettingsNode::InkItem(index)) = (self, node) else { return None; };
-        snapshot.lock().ok()?.as_ref()?.get(usize::from(index)).cloned()
+        snapshot.lock().ok()?.as_ref()?.iter().find(|item| item.button as u8 == index).cloned()
     }
 
     fn properties(&self, node: SettingsNode, focused: bool) -> Option<ElementProperties<'static>> {
@@ -640,7 +677,7 @@ impl FragmentRootAbi_Impl for WindowProvider_Impl {
     }
 }
 
-#[implement(ProviderAbi, FragmentAbi, IInvokeProvider, Agile = false)]
+#[implement(ProviderAbi, FragmentAbi, IInvokeProvider, IToggleProvider, Agile = false)]
 struct SettingsChild {
     root: FragmentRootAbi,
     hwnd: usize,
@@ -666,6 +703,7 @@ impl SettingsChild {
             SettingsNode::ChooseFolder => Some(FolderCommand::Choose),
             SettingsNode::DisableFolder => Some(FolderCommand::Disable),
             SettingsNode::DeleteDrafts => self.buttons.properties(self.node, false).filter(|p| p.enabled).map(|_| FolderCommand::RequestClear),
+            SettingsNode::Capture(_) => None,
             SettingsNode::Root | SettingsNode::TraySettings | SettingsNode::TrayExit | SettingsNode::InkItem(_) => None,
         }
     }
@@ -683,6 +721,12 @@ impl SettingsChild {
 
 impl IInvokeProvider_Impl for SettingsChild_Impl {
     fn Invoke(&self) -> Result<()> {
+        if self.node == SettingsNode::Capture(2) {
+            self.check_live()?;
+            let available = self.buttons.properties(self.node, false).is_some_and(|p| p.enabled);
+            if available && super::settings_window::post_capture_action(self.hwnd as RawHwnd, true) { return Ok(()); }
+            return Err(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32).into());
+        }
         if let Items::Buttons(_, session) = &self.buttons {
             self.check_live()?;
             if self.buttons.button(self.node).is_some_and(|item| super::ink_windows::invoke_button(self.hwnd as RawHwnd, *session, item.button)) { return Ok(()); }
@@ -711,6 +755,26 @@ impl IInvokeProvider_Impl for SettingsChild_Impl {
     }
 }
 
+impl IToggleProvider_Impl for SettingsChild_Impl {
+    fn Toggle(&self) -> Result<()> {
+        self.check_live()?;
+        if self.node != SettingsNode::Capture(0) { return Err(E_NOTIMPL.into()); }
+        if !self.buttons.properties(self.node, false).is_some_and(|p| p.enabled) {
+            return Err(HRESULT(UIA_E_ELEMENTNOTENABLED as i32).into());
+        }
+        if super::settings_window::post_capture_action(self.hwnd as RawHwnd, false) { Ok(()) }
+        else { Err(HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32).into()) }
+    }
+
+    fn ToggleState(&self) -> Result<ToggleState> {
+        self.check_live()?;
+        if self.node != SettingsNode::Capture(0) { return Err(E_NOTIMPL.into()); }
+        let Items::Settings(snapshot) = &self.buttons else { return Err(E_NOTIMPL.into()); };
+        snapshot.lock().ok().and_then(|slot| slot.as_ref()?.capture_state()).map(ToggleState)
+            .ok_or_else(|| HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32).into())
+    }
+}
+
 // All non-null out parameters are writable storage supplied by the COM caller.
 impl ProviderAbi_Impl for SettingsChild_Impl {
     unsafe fn ProviderOptions(&self, value: *mut ProviderOptions) -> HRESULT {
@@ -725,6 +789,16 @@ impl ProviderAbi_Impl for SettingsChild_Impl {
         if let Err(error) = self.check_live() { return error.code(); }
         if matches!(self.node, SettingsNode::InkItem(_)) && self.buttons.properties(self.node, false).is_none() {
             return HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32);
+        }
+        if self.buttons.properties(self.node, false).is_some() {
+            if pattern == UIA_TogglePatternId && self.node == SettingsNode::Capture(0) {
+                unsafe { value.write(self.to_interface::<IToggleProvider>().into_raw()) };
+                return S_OK;
+            }
+            if pattern == UIA_InvokePatternId && self.node == SettingsNode::Capture(2) {
+                unsafe { value.write(self.to_interface::<IInvokeProvider>().into_raw()) };
+                return S_OK;
+            }
         }
         if pattern == UIA_InvokePatternId && (self.command().is_some() || matches!(self.node, SettingsNode::TraySettings | SettingsNode::TrayExit | SettingsNode::InkItem(_))) {
             unsafe { value.write(self.to_interface::<IInvokeProvider>().into_raw()) };
@@ -743,8 +817,14 @@ impl ProviderAbi_Impl for SettingsChild_Impl {
         };
         use windows::Win32::UI::Accessibility::{ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, UIA_ExpandCollapseExpandCollapseStatePropertyId};
         use crate::ui::toolbar::Button::*;
+        if id == UIA_ToggleToggleStatePropertyId && self.node == SettingsNode::Capture(0) {
+            return match self.ToggleState() {
+                Ok(state) => { unsafe { value.write(super::uia_properties::integer(state.0)) }; S_OK }
+                Err(error) => error.code(),
+            };
+        }
         let property = if id == UIA_ExpandCollapseExpandCollapseStatePropertyId && let Some(item) = self.buttons.button(self.node)
-            && matches!(item.button, Rectangle | Ellipse | Shape | Palette | Width | Dim) {
+            && matches!(item.button, Rectangle | Ellipse | Shape | Palette | Width | Dim | More) {
             let state = if item.expanded { ExpandCollapseState_Expanded } else { ExpandCollapseState_Collapsed };
             Ok(super::uia_properties::integer(state.0))
         } else if id == UIA_IsOffscreenPropertyId {
@@ -830,6 +910,18 @@ impl FragmentAbi_Impl for SettingsChild_Impl {
             use crate::ui::tray_menu::Action;
             let action = match self.node { SettingsNode::TraySettings => Action::Settings, SettingsNode::TrayExit => Action::Exit, _ => return E_NOTIMPL };
             return if super::tray_window::focus_automation(self.hwnd as RawHwnd, *generation, action) { S_OK } else { HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32) };
+        }
+        if let SettingsNode::Capture(index @ (0 | 2)) = self.node {
+            if let Err(error) = self.check_live() { return error.code(); }
+            let Some(properties) = self.buttons.properties(self.node, false) else {
+                return HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32);
+            };
+            if !properties.enabled { return HRESULT(UIA_E_ELEMENTNOTENABLED as i32); }
+            return if super::settings_window::automation_focus_capture(self.hwnd as RawHwnd, index == 2) {
+                S_OK
+            } else {
+                HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)
+            };
         }
         match self.enabled_command() {
             Ok(command) if super::settings_window::automation_focus(self.hwnd as RawHwnd, command) => S_OK,
@@ -1016,6 +1108,24 @@ fn buttons_fragment_follows_live_snapshot_and_revokes_held_pattern() {
     let props = items.properties(palette, true).unwrap();
     assert_eq!((props.name, props.role, props.has_keyboard_focus, props.selected), ("Color", UIA_ButtonControlTypeId, true, None));
     assert!(!items.properties(palette, false).unwrap().has_keyboard_focus);
+    // At this width "More" occupies Dim's old ordinal. The held Dim
+    // fragment must not silently become an action on the new command.
+    {
+        let mut snapshot = snapshot.lock().unwrap();
+        let row = snapshot.as_mut().unwrap();
+        row.retain(|item| !matches!(item.button, Shape | Dim));
+        row.insert(row.len() - 1, ToolbarItem {
+            button: More, name: "More", focused: false, selected: false,
+            expanded: false, bounds: Default::default(),
+        });
+    }
+    let dim = SettingsNode::InkItem(Dim as u8);
+    let more = SettingsNode::InkItem(More as u8);
+    assert!(items.button(dim).is_none());
+    assert!(items.navigate(dim, NavigateDirection_NextSibling).is_none());
+    assert_eq!(items.navigate(SettingsNode::InkItem(Width as u8), NavigateDirection_NextSibling), Some(more));
+    assert_eq!(items.button(more).unwrap().name, "More");
+    assert_eq!(items.properties(palette, true).unwrap().name, "Color");
     let lifetime = Arc::new(());
     let child: FragmentAbi = SettingsChild {
         root: window_provider(HWND(null_mut()), &lifetime, ElementProperties {

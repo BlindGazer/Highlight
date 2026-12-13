@@ -9,6 +9,7 @@ pub(crate) mod menu_motion;
 pub(crate) mod settings;
 pub(crate) mod tray_menu;
 pub(crate) mod toolbar;
+pub(crate) mod toolbar_layout;
 pub(crate) mod toolbar_options;
 pub(crate) mod canvas;
 
@@ -19,9 +20,13 @@ use gpui::{AssetSource, SharedString};
 pub(crate) struct Icons;
 
 macro_rules! fluent {
-    ($name:literal) => { (concat!("ic_fluent_", $name, "_24_regular.svg"), include_bytes!(concat!("../../docs/design/3.4-r3/icons/ic_fluent_", $name, "_24_regular.svg"))) };
+    ($name:literal) => { (concat!("ic_fluent_", $name, "_24_regular.svg"), include_bytes!(concat!("../../docs/design/icons/ic_fluent_", $name, "_24_regular.svg"))) };
 }
 const ICONS: &[(&str, &[u8])] = &[
+    (
+        "toolbar-more.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>"#,
+    ),
     fluent!("pen"), fluent!("highlight"), fluent!("rectangle_landscape"), fluent!("circle"),
     fluent!("line_thickness"), fluent!("brightness_high"), fluent!("camera"),
     (
@@ -30,31 +35,31 @@ const ICONS: &[(&str, &[u8])] = &[
     ),
     (
         "shape-style.svg",
-        include_bytes!("../../docs/design/3.4-r3/icons/ic_fluent_paint_bucket_24_regular.svg"),
+        include_bytes!("../../docs/design/icons/ic_fluent_paint_bucket_24_regular.svg"),
     ),
     (
         "color.svg",
-        include_bytes!("../../docs/design/3.4-r3/icons/ic_fluent_color_24_regular.svg"),
+        include_bytes!("../../docs/design/icons/ic_fluent_color_24_regular.svg"),
     ),
     (
         "eyedropper.svg",
-        include_bytes!("../../docs/design/3.4-r3/icons/ic_fluent_eyedropper_24_regular.svg"),
+        include_bytes!("../../docs/design/icons/ic_fluent_eyedropper_24_regular.svg"),
     ),
     (
         "settings.svg",
-        include_bytes!("../../docs/design/3.4-r3/icons/ic_fluent_settings_24_regular.svg"),
+        include_bytes!("../../docs/design/icons/ic_fluent_settings_24_regular.svg"),
     ),
     (
         "exit.svg",
-        include_bytes!("../../docs/design/3.4-r3/icons/ic_fluent_sign_out_24_regular.svg"),
+        include_bytes!("../../docs/design/icons/ic_fluent_sign_out_24_regular.svg"),
     ),
     (
         "folder.svg",
-        include_bytes!("../../docs/design/3.4-r3/icons/ic_fluent_folder_24_regular.svg"),
+        include_bytes!("../../docs/design/icons/ic_fluent_folder_24_regular.svg"),
     ),
     (
         "delete.svg",
-        include_bytes!("../../docs/design/3.4-r3/icons/ic_fluent_delete_24_regular.svg"),
+        include_bytes!("../../docs/design/icons/ic_fluent_delete_24_regular.svg"),
     ),
 ];
 

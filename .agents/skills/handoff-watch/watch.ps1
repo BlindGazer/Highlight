@@ -7,14 +7,19 @@ $ErrorActionPreference='Stop'
 $Root=(Resolve-Path -LiteralPath $Root).Path
 if ($TestFixture -and !(Test-Path -LiteralPath (Join-Path $Root '.handoff-test-fixture'))) { throw 'Test fixture marker missing' }
 if ($Role -ne 'analyst' -and (!$Feature -or $Feature -match '(^/|\\|:|(?:^|/)\.{1,2}(?:/|$))')) {throw 'Provide the verified feature key'}
+if ($Role -eq 'developer' -and $Feature -notmatch '^[a-zA-Z0-9][a-zA-Z0-9_-]*$') {throw 'Provide a single feature key'}
 $dir=Join-Path $Root '.agents/.handoff'
 function Scan {
  $map=@{}
+ if ($Role -eq 'developer') {
+  $p="$Feature/analyst-to-developer.md"; $file=Join-Path $dir $p
+  if(Test-Path -LiteralPath $file -PathType Leaf){$map[$p]=(Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash}
+  return $map
+ }
  if(Test-Path -LiteralPath $dir){foreach($f in Get-ChildItem -LiteralPath $dir -Recurse -Force -File){
   $p=$f.FullName.Substring($dir.Length+1).Replace('\','/')
   $kind=switch ($Role){
    analyst {'all'}
-   developer {if($p -in @("$Feature/code-review.md","$Feature/code-response.md")){'code'}}
    'requirements-reviewer' {if($p -in @("$Feature/requirements-review.md","$Feature/requirements-response.md",'requirements-review-role-feedback.md','requirements-review-role-response.md')){'req'}}
    'code-reviewer' {if($p -in @("$Feature/code-review.md","$Feature/code-response.md",'code-review-role-feedback.md','code-review-role-response.md')){'code'}}
   }
@@ -22,8 +27,8 @@ function Scan {
  }};return $map
 }
 function Incoming($p){switch($Role){
- analyst {return ($p -notmatch '(^|/)requirements-response\.md$|^[^/]+-role-response\.md$')}
- developer {return $p -eq "$Feature/code-review.md"}
+ analyst {return ($p -notmatch '(^|/)(?:requirements-response|analyst-to-developer)\.md$|^[^/]+-role-response\.md$')}
+ developer {return $p -eq "$Feature/analyst-to-developer.md"}
  default {return $p -match 'response\.md$'}
 }}
 if($Snapshot){ConvertTo-Json -InputObject (Scan) -Compress;return}

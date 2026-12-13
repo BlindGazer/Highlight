@@ -50,7 +50,7 @@ mod tests {
     use super::*;
     #[test]
     fn access_message_matches_the_approved_dictionary_in_both_languages() {
-        let dictionary = include_str!("../../docs/design/3.4-r3/copy.md");
+        let dictionary = include_str!("../../docs/design/copy.md");
         let approved_row = format!(
             "| {} | {} |",
             Cause::Access.detail(Language(true)),

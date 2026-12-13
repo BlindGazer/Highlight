@@ -32,6 +32,92 @@ thread_local! {
     static PENDING_AUTOMATION_FOCUS: Cell<Option<isize>> = const { Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static CAPTURE_OPERATION: RefCell<Option<Box<dyn FnMut(HWND, u32) -> io::Result<()>>>> = RefCell::new(None);
+    pub(super) static CAPTURE_LANGUAGE: Cell<Option<Language>> = const { Cell::new(None) };
+}
+thread_local! { static CAPTURE_PENDING: Cell<Option<bool>> = const { Cell::new(None) }; }
+
+#[cfg(test)]
+pub(super) mod command_fixture {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(in crate::windows) enum Effect {
+        Capture(bool),
+        Choose(Option<PathBuf>),
+        Clear(PathBuf, Vec<PathBuf>),
+        Unexpected,
+    }
+
+    pub(in crate::windows) struct Backend {
+        pub folder: PathBuf,
+        pub tiles: Vec<PathBuf>,
+        pub effects: Vec<Effect>,
+    }
+
+    thread_local! { pub(in crate::windows) static BACKEND: RefCell<Option<Backend>> = const { RefCell::new(None) }; }
+
+    pub(in crate::windows) fn installed() -> bool { BACKEND.with_borrow(Option::is_some) }
+
+    pub(in crate::windows) fn published_capture() -> Option<i32> {
+        BUTTONS.with_borrow(|buttons| buttons.as_ref()?.lock().ok()?.as_ref()?.capture_state())
+    }
+
+    pub(in crate::windows) fn gallery() -> Option<DraftFolder> {
+        BACKEND.with_borrow(|slot| slot.as_ref().map(|backend| {
+            let mut bmp = Vec::new();
+            drafts::bmp(&mut bmp, 1, 1, &[0x00336699]).expect("encode fixture thumbnail in memory");
+            let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Bmp, bmp));
+            DraftFolder::Available(backend.folder.clone(), backend.tiles.iter().cloned()
+                .map(|path| DraftTile { path, image: image.clone() }).collect())
+        }))
+    }
+}
+
+
+fn apply_capture_setting(include: bool) -> io::Result<()> {
+    #[cfg(test)]
+    if command_fixture::installed() {
+        command_fixture::BACKEND.with_borrow_mut(|slot| {
+            slot.as_mut().unwrap().effects.push(command_fixture::Effect::Capture(include));
+        });
+        return super::capture_privacy::change_policy_for_test(include, |_, _| Ok(()));
+    }
+    #[cfg(test)]
+    if let Some(result) = CAPTURE_OPERATION.with_borrow_mut(|slot| {
+        slot.as_mut().map(|operation| super::capture_privacy::change_policy_for_test(include, operation))
+    }) { return result; }
+    super::capture_privacy::set_controls_in_screenshots(include)
+}
+
+fn capture_state() -> (bool, bool, Option<bool>) {
+    let (included, uncertain) = STATE.with_borrow(|s| s.capture_privacy.setting_state());
+    (included, uncertain, CAPTURE_PENDING.get())
+}
+
+#[cfg(test)]
+pub(super) fn capture_fixture_generation() -> isize { VISIBILITY_GENERATION.get() }
+
+#[cfg(test)]
+pub(super) fn capture_fixture_view() -> Option<WindowHandle<Settings>> { VIEW.get() }
+
+#[cfg(test)]
+pub(super) fn clear_capture_fixture() {
+    CAPTURE_OPERATION.take();
+    CAPTURE_LANGUAGE.set(None);
+    CAPTURE_PENDING.set(None);
+}
+
+pub(super) fn post_capture_action(hwnd: HWND, retry: bool) -> bool {
+    let (host, owner) = STATE.with_borrow(|s| (s.host, s.preferences));
+    !host.is_null() && hwnd == owner && !owner.is_null() && unsafe {
+        IsWindowVisible(owner) != 0 && PostMessageW(host, AUTOMATION_ACTION, 4 + usize::from(retry), VISIBILITY_GENERATION.get()) != 0
+    }
+}
+
 pub(super) fn language() -> Language {
     // SAFETY: This query has no arguments or mutable state owned by the caller.
     language_from_ui_langid(unsafe { GetUserDefaultUILanguage() })
@@ -56,15 +142,85 @@ fn language_uses_ui_langid_with_english_fallback() {
     }
 }
 
-fn snapshot() -> DraftFolder {
-    let (path, error) = STATE.with_borrow(|s| (s.draft_folder.clone(), s.draft_folder_read_error));
+fn target(window: &Window) -> [u32; 2] { crate::ui::settings::preview_pixels(window.viewport_size().width.into(), window.scale_factor()) }
+
+fn snapshot(window: &Window) -> DraftFolder {
+    SNAPSHOT_REV.set(SNAPSHOT_REV.get().wrapping_add(1));
+    #[cfg(test)]
+    if let Some(folder) = command_fixture::gallery() { return folder; }
+    load_snapshot(folder_key(), target(window))
+}
+
+fn resize_worker<T: Send + 'static>(executor: &gpui::BackgroundExecutor, work: impl FnOnce() -> T + Send + 'static) -> gpui::Task<T> {
+    executor.spawn(async move {
+        static SCAN: Mutex<()> = Mutex::new(());
+        let _guard = SCAN.lock().unwrap_or_else(|e| e.into_inner());
+        work()
+    })
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "runs the GPUI event loop on synthetic data"]
+fn resize_worker_keeps_dispatch_alive() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::time::{Duration,Instant};
+    let observed = std::rc::Rc::new(Cell::new(false));
+    let result = observed.clone();
+    let root = std::env::temp_dir().join(format!("highlight-drafts-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&root).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { std::fs::remove_dir_all(&self.0).unwrap(); } }
+    let _cleanup = Cleanup(root.clone());
+    let state=root.join("state");let files=root.join("drafts");std::fs::create_dir(&files).unwrap();
+    let ink=|x:usize,y:usize| y<9 && x%2==0 || (16..25).contains(&y) && (matches!(x,18|22|26) || y==20 && (18..23).contains(&x));
+    let pixels=(0..2168*1220).map(|i| if ink(i%2168/4,i/2168/4){0}else{0xffffff}).collect::<Vec<_>>();
+    for _ in 0..8 { drafts::save(&state,&files,2168,1220,&pixels).unwrap(); }
+    gpui::Application::new().run(move |cx| {
+        let probe = cx.open_window(WindowOptions { show:false, focus:false,..Default::default() },|_,cx|cx.new(|_|gpui::EmptyView)).unwrap();
+        let raw = probe.update(cx,|_,w,_|hwnd(w).unwrap() as isize).unwrap();
+        let started = Arc::new(AtomicBool::new(false));
+        let ack = Arc::new(AtomicBool::new(false));
+        let (s,a) = (started.clone(),ack.clone());
+        let job = resize_worker(cx.background_executor(), move || {
+            let now = Instant::now(); s.store(true,SeqCst);
+            let sender=std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5)); let t=Instant::now();let mut result=0;
+                let delivered=unsafe {SendMessageTimeoutW(raw as HWND,WM_NULL,0,0,SMTO_BLOCK,2000,&mut result)};
+                (delivered!=0,t.elapsed(),now.elapsed())
+            });
+            let images=drafts::gallery(&state,&files,[542,306]).unwrap();
+            let elapsed=now.elapsed();let overlap=a.load(SeqCst);
+            let (delivered,latency,done)=sender.join().unwrap(); eprintln!("addressed WM_NULL latency {latency:?}, completion {done:?}, disk scan {elapsed:?}");
+            assert!(delivered && done<elapsed);
+            assert_eq!(images.len(),8);
+            for entry in images { assert_eq!(entry.thumbnail_bmp.len(),54+542*305*4);for (i,p) in entry.thumbnail_bmp[54..].chunks_exact(4).enumerate() { assert_eq!(p[0],if ink(i%542,i/542){0}else{255}); } }
+            (overlap,elapsed)
+        });
+        cx.spawn(async move |cx| {
+            while !started.load(SeqCst) { cx.background_executor().timer(Duration::from_millis(5)).await; }
+            let now = Instant::now();
+            cx.background_executor().timer(Duration::from_millis(5)).await;
+            ack.store(true,SeqCst);
+            let dispatch = now.elapsed();
+            let (overlap,total)=job.await; eprintln!("8 x 2168x1220 on disk: UI timer {dispatch:?}, total {total:?}");
+            result.set(overlap);cx.update(|cx|cx.quit()).unwrap();
+        }).detach();
+    });
+    assert!(observed.get(), "UI callback did not execute while thumbnails were loading");
+}
+
+type FolderKey = (Option<std::path::PathBuf>, Option<io::ErrorKind>);
+thread_local! { static SNAPSHOT_REV: Cell<u64> = const { Cell::new(0) }; }
+fn folder_key() -> FolderKey { STATE.with_borrow(|s| (s.draft_folder.clone(), s.draft_folder_read_error)) }
+fn load_snapshot((path,error): FolderKey, pixels: [u32;2]) -> DraftFolder {
     if let Some(error) = error {
         return DraftFolder::SettingUnreadable(error);
     }
     let Some(path) = path else {
         return DraftFolder::Disabled;
     };
-    match settings::settings_dir().and_then(|state| drafts::gallery(&state, &path)) {
+    match settings::settings_dir().and_then(|state| drafts::gallery(&state, &path, pixels)) {
         Ok(files) => DraftFolder::Available(path, files.into_iter().map(|f| DraftTile { path: f.path, image: Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Bmp, f.thumbnail_bmp)) }).collect()),
         Err(error) => DraftFolder::Unavailable(path, error.kind()),
     }
@@ -100,6 +256,8 @@ pub(super) fn create(cx: &mut App) -> gpui::Result<()> {
 fn create_settings(cx: &mut App) -> gpui::Result<()> {
     let generation = VISIBILITY_GENERATION.get();
     let language = language();
+    #[cfg(test)]
+    let language = CAPTURE_LANGUAGE.get().unwrap_or(language);
     let bounds = Bounds::centered(None, size(px(516.), px(350.)), cx);
     let buttons: AutomationSnapshot = Arc::new(Mutex::new(None));
     let painted_buttons = buttons.clone();
@@ -141,10 +299,37 @@ fn create_settings(cx: &mut App) -> gpui::Result<()> {
                     }
                 })
                 .detach();
-                Settings::new(
+                let mut last = target(window);
+                let mut pending = None;
+                cx.observe_window_bounds(window, move |_: &mut Settings, window, cx| {
+                    let next = target(window);
+                    if next != last {
+                        last = next;
+                        let rev = SNAPSHOT_REV.get().wrapping_add(1);
+                        SNAPSHOT_REV.set(rev);
+                        #[cfg(test)]
+                        if command_fixture::installed() { return; }
+                        let key = folder_key();
+                        // Dropping the previous timer coalesces live resize messages.
+                        pending.replace(cx.spawn_in(window, async move |view, cx| {
+                            cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+                            let current = || rev == SNAPSHOT_REV.get() && generation == VISIBILITY_GENERATION.get() && key == folder_key();
+                            if !current() { return; }
+                            let source = key.clone();
+                            let folder = resize_worker(cx.background_executor(), move || load_snapshot(source, next)).await;
+                            let _ = view.update_in(cx, |settings, window, cx| {
+                                if current() && next == target(window) { settings.refresh(folder, window, cx); }
+                            });
+                        }));
+                    }
+                }).detach();
+                let capture_snapshot = std::rc::Rc::new(RefCell::new(None));
+                let published_capture = capture_snapshot.clone();
+                let mut settings = Settings::new(
                     language, DraftFolder::Disabled, dispatch,
                     Box::new(move |snapshot| {
                         let next = super::uia_tree::SettingsButtons::new(snapshot);
+                        let next = next.with_capture(published_capture.take());
                         let changed = if let Ok(mut current) = painted_buttons.lock() {
                             let changed = current.as_ref().and_then(|old| old.focused_node(true)) != next.focused_node(true);
                             *current = Some(next);
@@ -153,7 +338,10 @@ fn create_settings(cx: &mut App) -> gpui::Result<()> {
                         if changed { queue_automation_focus(); }
                     }),
                     automation_client_size, window, cx,
-                )
+                );
+                settings.capture = Some(crate::ui::settings::CaptureCard::new(cx, move |value| { capture_snapshot.replace(value); }));
+                settings.sync_capture(capture_state(), false, window, cx);
+                settings
             })
         },
     )?;
@@ -201,6 +389,16 @@ pub(super) fn automation_action(cx: &mut AsyncApp, code: usize, generation: isiz
     if generation != VISIBILITY_GENERATION.get() || picker_open()
         || STATE.with_borrow(|s| !s.color_dialog.is_null())
     { return; }
+    if matches!(code, 4 | 5) {
+        let owner = STATE.with_borrow(|s| s.preferences);
+        if owner.is_null() || unsafe { IsWindowVisible(owner) == 0 || IsIconic(owner) != 0 || IsWindowEnabled(owner) == 0 } {
+            return;
+        }
+        if let Some(view) = VIEW.get() {
+            let _ = view.update(cx, |settings, window, cx| settings.capture_request(code == 5, window, cx));
+        }
+        return;
+    }
     let command = match code {
         1 => FolderCommand::Choose,
         2 => FolderCommand::Disable,
@@ -216,6 +414,14 @@ pub(super) fn automation_action(cx: &mut AsyncApp, code: usize, generation: isiz
 }
 
 pub(super) fn automation_focus(owner: HWND, command: FolderCommand) -> bool {
+    focus_settings(owner, |settings, window, cx| settings.focus_folder_command(command, window, cx))
+}
+
+pub(super) fn automation_focus_capture(owner: HWND, retry: bool) -> bool {
+    focus_settings(owner, |settings, window, cx| settings.focus_capture(retry, window, cx))
+}
+
+fn focus_settings(owner: HWND, focus: impl FnOnce(&mut Settings, &mut Window, &mut gpui::Context<Settings>) -> bool) -> bool {
     if owner.is_null() || picker_open()
         || !STATE.with_borrow(|s| s.preferences == owner && s.color_dialog.is_null())
     { return false; }
@@ -227,8 +433,7 @@ pub(super) fn automation_focus(owner: HWND, command: FolderCommand) -> bool {
     let Some(mut cx) = super::UI.with_borrow(Clone::clone) else { return false; };
     // The pinned AsyncApp::update_window uses try_borrow_mut; a busy App
     // fails without waiting or pumping. The closure only changes logical UI state.
-    view.update(&mut cx, |settings, window, cx| settings.focus_folder_command(command, window, cx))
-        .unwrap_or(false)
+    view.update(&mut cx, focus).unwrap_or(false)
 }
 
 fn dispatch(command: SettingsCommand) -> bool {
@@ -249,9 +454,9 @@ pub(super) fn show(cx: &mut AsyncApp) -> gpui::Result<()> {
         cx.update(create_settings)??;
     }
     let view = VIEW.get().ok_or_else(|| io::Error::other("Settings window is missing"))?;
-    let folder = snapshot();
+
     let prefs = view.update(cx, |settings, window, cx| {
-        settings.refresh(folder, window, cx);
+        settings.refresh(snapshot(window), window, cx);
         hwnd(window)
     })?;
     let prefs = prefs.ok_or_else(|| io::Error::other("Settings HWND is missing"))?;
@@ -316,8 +521,8 @@ pub(super) fn close(generation: isize) {
         return;
     }
     let Some(cx) = super::UI.with_borrow(Clone::clone) else { return; };
-    let (prefs, active, input, tip) =
-        STATE.with_borrow(|s| (s.preferences, s.active, s.input, s.tip));
+    let (prefs, active, input) =
+        STATE.with_borrow(|s| (s.preferences, s.active, s.input));
     if prefs.is_null() {
         return;
     }
@@ -345,7 +550,7 @@ pub(super) fn close(generation: isize) {
             && STATE.with_borrow(|s| s.active && s.input == input)
             && (GetForegroundWindow() != input || GetFocus() != input)
         {
-            super::show_focus_hint(tip);
+            super::show_focus_hint();
         }
     }
     super::uia_provider::detach_settings(prefs);
@@ -358,15 +563,17 @@ pub(super) fn set_above_overlay(prefs: HWND, active: bool) -> io::Result<()> {
     if prefs.is_null() {
         return Ok(());
     }
+    let affinity = STATE.with_borrow(|state| state.capture_privacy.settings_affinity(active));
+    #[cfg(test)]
+    let simulated = command_fixture::installed();
+    #[cfg(not(test))]
+    let simulated = false;
+    if !simulated {
+        super::capture_privacy::apply_control(prefs, super::capture_privacy::CaptureControl::Settings, affinity)?;
+    }
     // SAFETY: The GPUI settings HWND belongs to this thread and is top-level.
     unsafe {
-        let affinity = if active {
-            WDA_EXCLUDEFROMCAPTURE
-        } else {
-            WDA_NONE
-        };
-        if SetWindowDisplayAffinity(prefs, affinity) == 0
-            || SetWindowPos(
+        if SetWindowPos(
                 prefs,
                 if active { HWND_TOPMOST } else { HWND_NOTOPMOST },
                 0,
@@ -391,8 +598,8 @@ pub(super) fn refresh(cx: &mut AsyncApp) {
         // A hidden or minimized window is refreshed on show or activation.
         let prefs = STATE.with_borrow(|s| s.preferences);
         if !prefs.is_null() && unsafe { IsWindowVisible(prefs) != 0 && IsIconic(prefs) == 0 } {
-            let folder = snapshot();
-            let _ = view.update(cx, |settings, window, cx| settings.refresh(folder, window, cx));
+
+            let _ = view.update(cx, |settings, window, cx| settings.refresh(snapshot(window), window, cx));
         }
     }
 }
@@ -415,6 +622,19 @@ pub(super) fn folder_command(cx: &mut AsyncApp, code: usize, generation: isize) 
         let _ = view.update(cx, |settings, window, cx| settings.discard_pending_command(window, cx));
         return;
     }
+    if code == 3 && let Some(include) = REQUEST.with_borrow(|slot| {
+        match slot.as_ref() {
+            Some((g, SettingsCommand::Capture(include))) if *g == generation => Some(*include),
+            _ => None,
+        }
+    }) {
+        REQUEST.take();
+        let result = apply_capture_setting(include);
+        CAPTURE_PENDING.set(result.err().map(|_| include));
+        PICKING.set(false);
+        let _ = view.update(cx, |settings, window, cx| settings.sync_capture(capture_state(), true, window, cx));
+        return;
+    }
     let result = if code == 3 {
         match REQUEST.take() {
             Some((g, cmd)) if g == generation => gallery_command(owner, cmd),
@@ -422,15 +642,35 @@ pub(super) fn folder_command(cx: &mut AsyncApp, code: usize, generation: isize) 
         }
     } else { edit_folder(code) };
     PICKING.set(false);
-    let folder = snapshot();
+
     let _ = view.update(cx, |settings, window, cx| {
-        settings.finish(folder, result, window, cx)
+        settings.finish(snapshot(window), result, window, cx)
     });
 }
 
 fn gallery_command(owner: HWND, cmd: SettingsCommand) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     let folder = STATE.with_borrow(|s| s.draft_folder.clone()).ok_or_else(|| io::Error::other("No active folder"))?;
+    #[cfg(test)]
+    if command_fixture::installed() {
+        use command_fixture::{BACKEND, Effect};
+        return BACKEND.with_borrow_mut(|slot| {
+            let backend = slot.as_mut().unwrap();
+            match cmd {
+                SettingsCommand::Clear(expected, paths) if expected == folder => {
+                    let exact = paths == backend.tiles;
+                    backend.effects.push(Effect::Clear(expected, paths));
+                    if !exact { return Err(io::Error::other("unexpected fixture deletion payload")); }
+                    backend.tiles.clear();
+                    Ok(())
+                }
+                _ => {
+                    backend.effects.push(Effect::Unexpected);
+                    Err(io::Error::other("fixture blocked unexpected gallery effect"))
+                }
+            }
+        });
+    }
     let state = settings::settings_dir()?;
     match cmd {
         SettingsCommand::Open(path) if path.parent() == Some(folder.as_path()) && drafts::list(&state, &folder)?.contains(&path) => {
@@ -444,6 +684,16 @@ fn gallery_command(owner: HWND, cmd: SettingsCommand) -> io::Result<()> {
     }
 }
 
+fn pick_folder(owner: HWND, initial: Option<&std::path::Path>) -> io::Result<Option<std::path::PathBuf>> {
+    #[cfg(test)]
+    if command_fixture::installed() {
+        use command_fixture::{BACKEND, Effect};
+        BACKEND.with_borrow_mut(|slot| slot.as_mut().unwrap().effects.push(Effect::Choose(initial.map(std::path::Path::to_path_buf))));
+        return Ok(None);
+    }
+    folder_picker::pick(owner, initial)
+}
+
 fn edit_folder(code: usize) -> io::Result<()> {
     let selected = match code {
         1 => {
@@ -451,7 +701,7 @@ fn edit_folder(code: usize) -> io::Result<()> {
             if owner == null_mut() {
                 return Err(io::Error::other("Settings HWND is missing"));
             }
-            let Some(path) = folder_picker::pick(owner, initial.as_deref())? else {
+            let Some(path) = pick_folder(owner, initial.as_deref())? else {
                 return Ok(());
             };
             if !path.is_absolute() || !path.metadata()?.is_dir() {
@@ -465,6 +715,12 @@ fn edit_folder(code: usize) -> io::Result<()> {
         2 => None,
         _ => return Ok(()),
     };
+    #[cfg(test)]
+    if command_fixture::installed() {
+        use command_fixture::{BACKEND, Effect};
+        BACKEND.with_borrow_mut(|slot| slot.as_mut().unwrap().effects.push(Effect::Unexpected));
+        return Err(io::Error::other("fixture blocked folder persistence"));
+    }
     settings::store_folder(selected.as_deref())?;
     STATE.with_borrow_mut(|s| {
         s.draft_folder = selected;

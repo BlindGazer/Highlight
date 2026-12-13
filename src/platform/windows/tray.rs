@@ -157,6 +157,22 @@ mod registration_tests {
     }
 }
 
+/// Version 4 packs the icon ID above the mouse notification. A single click is not a shortcut.
+pub(super) fn opens_settings(event: WPARAM) -> bool {
+    event as u32 == (ICON_ID << 16 | windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK)
+}
+
+#[cfg(test)]
+#[test]
+fn only_our_primary_double_click_opens_settings() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDBLCLK, WM_LBUTTONUP};
+    for (id, event, expected) in [(ICON_ID, WM_LBUTTONDBLCLK, true), (2, WM_LBUTTONDBLCLK, false),
+        (ICON_ID, WM_LBUTTONUP, false), (ICON_ID, NIN_SELECT, false),
+        (ICON_ID, WM_CONTEXTMENU, false), (ICON_ID, NIN_KEYSELECT, false)] {
+        assert_eq!(opens_settings(((id << 16) | event) as WPARAM), expected);
+    }
+}
+
 /// Decode the version-4 notification and resolve the shell's anchor in device pixels.
 pub(super) fn anchor(hwnd: HWND, event: WPARAM, coordinates: WPARAM) -> Option<RECT> {
     let event = event as u32;

@@ -19,6 +19,14 @@ pub(crate) fn automation_geometry(
     border: Pixels,
     client_size: AutomationClientSize,
 ) -> impl IntoElement {
+    automation_geometry_with_border(target, [border; 4], client_size)
+}
+
+pub(crate) fn automation_geometry_with_border(
+    target: AutomationBounds,
+    [top, right, bottom, left]: [Pixels; 4],
+    client_size: AutomationClientSize,
+) -> impl IntoElement {
     // The absolute child starts at the padding box; include the actual border.
     canvas(|_, _, _| (), move |bounds: Bounds<Pixels>, (), window, _| {
         let clip = window.content_mask().bounds;
@@ -38,8 +46,8 @@ pub(crate) fn automation_geometry(
         }
     })
     .absolute()
-    .top(-border)
-    .left(-border)
-    .right(-border)
-    .bottom(-border)
+    .top(-top)
+    .left(-left)
+    .right(-right)
+    .bottom(-bottom)
 }

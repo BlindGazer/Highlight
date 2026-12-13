@@ -3,91 +3,18 @@ use std::io;
 use windows_sys::Win32::{
     Foundation::{HWND, POINT},
     Graphics::Gdi::{GetPixel, HDC},
-    UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindowVisible},
+    UI::WindowsAndMessaging::IsWindowVisible,
 };
-#[link(name = "dwmapi")]
-unsafe extern "system" {
-    fn DwmGetWindowAttribute(hwnd: HWND, attr: u32, value: *mut u32, size: u32) -> i32;
-    fn DwmSetWindowAttribute(hwnd: HWND, attr: u32, value: *const u32, size: u32) -> i32;
-    fn DwmFlush() -> i32;
-}
-fn hr(code: i32) -> io::Result<()> {
-    if code < 0 {
-        Err(io::Error::other(format!("DWM: HRESULT {code:#010x}")))
-    } else {
-        Ok(())
-    }
-}
-fn cloak(hwnd: HWND, enable: bool) -> io::Result<()> {
-    hr(unsafe { DwmSetWindowAttribute(hwnd, 13, &u32::from(enable), 4) })
-}
-fn flags(hwnd: HWND) -> io::Result<u32> {
-    let mut value = 0;
-    hr(unsafe { DwmGetWindowAttribute(hwnd, 14, &mut value, 4) })?;
-    Ok(value)
-}
-fn flush() -> io::Result<()> {
-    hr(unsafe { DwmFlush() })
-}
-struct Restore(Vec<HWND>);
-impl Restore {
-    fn finish(&mut self) -> io::Result<()> {
-        let mut error = None;
-        self.0.retain(|&h| match cloak(h, false) {
-            Ok(()) => false,
-            Err(e) => {
-                error = Some(e);
-                true
-            }
-        });
-        let frame = flush();
-        error.map_or(frame, Err)
-    }
-}
-impl Drop for Restore {
-    fn drop(&mut self) {
-        if !self.0.is_empty() {
-            let _ = self.finish();
-        }
-    }
-}
+use super::window_cloak::{flags, with_cloaked_windows};
+#[cfg(test)]
+use super::window_cloak::{cloak, flush};
+
 fn sample_from(
     point: POINT,
     layers: &[HWND],
     read: impl FnOnce(POINT) -> io::Result<u32>,
 ) -> io::Result<u32> {
-    // Keep only windows owned by this thread; null slots denote absent optional UI.
-    // Snapshot before changing an owner, since children may inherit its cloak.
-    let mut visible = vec![];
-    for &h in layers {
-        if h.is_null() || visible.contains(&h) {
-            continue;
-        }
-        if unsafe { GetWindowThreadProcessId(h, std::ptr::null_mut()) }
-            != unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
-        {
-            return Err(io::Error::other("Недействительное или чужое окно пипетки"));
-        }
-        if unsafe { IsWindowVisible(h) } != 0 && flags(h)? == 0 {
-            visible.push(h);
-        }
-    }
-    let mut restore = Restore(vec![]);
-    let result = (|| {
-        for &h in &visible {
-            cloak(h, true)?;
-            restore.0.push(h);
-        }
-        flush()?;
-        for &h in &visible {
-            if flags(h)? == 0 {
-                return Err(io::Error::other("Слой всё ещё видим"));
-            }
-        }
-        read(point)
-    })();
-    restore.finish()?;
-    result
+    with_cloaked_windows(layers, &[], || read(point))
 }
 fn rgb(dc: HDC, x: i32, y: i32) -> io::Result<u32> {
     let bgr = unsafe { GetPixel(dc, x, y) };

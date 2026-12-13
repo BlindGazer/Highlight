@@ -18,6 +18,7 @@ pub(super) enum SettingsNode {
     ChooseFolder,
     DisableFolder,
     DeleteDrafts,
+    Capture(u8),
     TraySettings,
     TrayExit,
     // GPUI descriptor index within one ink menu or its separate buttons HWND.
@@ -35,6 +36,7 @@ impl SettingsNode {
             Self::TraySettings => 4,
             Self::TrayExit => 5,
             Self::InkItem(index) => 6 + i32::from(index),
+            Self::Capture(index) => 262 + i32::from(index),
         };
         // SAFETY: Allocate a one-dimensional, zero-based array of two VT_I4 values.
         let array = unsafe { SafeArrayCreateVector(VT_I4, 0, 2) };
@@ -106,14 +108,25 @@ use crate::ui::{automation_geometry::AutomationRect, settings::{AutomationButton
 use super::uia_properties::ElementProperties;
 use windows::Win32::UI::Accessibility::UIA_ButtonControlTypeId;
 
-pub(super) struct SettingsButtons([AutomationButton; 3]);
+pub(super) struct SettingsButtons([AutomationButton; 3], Option<crate::ui::settings::CaptureSnapshot>);
 
 impl SettingsButtons {
     pub(super) fn new(buttons: [AutomationButton; 3]) -> Self {
-        Self(buttons)
+        Self(buttons, None)
     }
 
+    pub(super) fn with_capture(mut self, capture: Option<crate::ui::settings::CaptureSnapshot>) -> Self {
+        self.1 = capture;
+        self
+    }
+
+    pub(super) fn capture_state(&self) -> Option<i32> { self.1.as_ref().map(|card| card.state) }
+
     pub(super) fn focused_node(&self, native_focus: bool) -> Option<SettingsNode> {
+        if let Some(retry) = self.1.as_ref().and_then(|card| card.focused) {
+            let node = SettingsNode::Capture(if retry { 2 } else { 0 });
+            if self.properties(node, native_focus).is_some_and(|p| p.has_keyboard_focus) { return Some(node); }
+        }
         [SettingsNode::ChooseFolder, SettingsNode::DisableFolder].into_iter().find(|&node| {
             self.properties(node, native_focus).is_some_and(|p| p.has_keyboard_focus)
         })
@@ -130,10 +143,27 @@ impl SettingsButtons {
     }
 
     pub(super) fn bounds(&self, node: SettingsNode) -> Option<AutomationRect> {
+        if let SettingsNode::Capture(index) = node {
+            self.properties(node, false)?;
+            return *self.1.as_ref()?.bounds.get(usize::from(index))?.lock().ok()?;
+        }
         *self.button(node)?.bounds.lock().ok()?
     }
 
     pub(super) fn properties(&self, node: SettingsNode, native_focus: bool) -> Option<ElementProperties<'static>> {
+        if let SettingsNode::Capture(index) = node {
+            use windows::Win32::UI::Accessibility::{UIA_CheckBoxControlTypeId, UIA_TextControlTypeId};
+            let card = self.1.as_ref()?;
+            let (name, id, role, interactive) = match index {
+                0 => (card.toggle, "capture-toggle", UIA_CheckBoxControlTypeId, true),
+                1 => (card.message, "capture-message", UIA_TextControlTypeId, false),
+                2 => (card.retry?, "capture-retry", UIA_ButtonControlTypeId, true),
+                _ => return None,
+            };
+            return Some(ElementProperties { name, automation_id: Some(id), role,
+                enabled: !interactive || card.enabled, keyboard_focusable: interactive,
+                has_keyboard_focus: native_focus && interactive && card.focused == Some(index == 2), selected: None });
+        }
         let button = self.button(node)?;
         let presentation = &button.presentation;
         let interactive = presentation.enabled && button.command.is_some();

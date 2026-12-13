@@ -2,6 +2,11 @@ name: Build Windows EXE
 
 on:
   workflow_dispatch:
+    inputs:
+      installer_run_id:
+        description: 'Test a completed build from this commit instead of building (run ID)'
+        type: string
+        required: false
   push:
     branches: [main]
   pull_request:
@@ -12,7 +17,18 @@ permissions:
   contents: read
 
 jobs:
+  installer:
+    if: github.event_name == 'workflow_dispatch' && inputs.installer_run_id != ''
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/installer.yml
+    with:
+      run_id: ${{ inputs.installer_run_id }}
+      commit: ${{ github.sha }}
+
   check:
+    if: github.event_name != 'workflow_dispatch' || inputs.installer_run_id == ''
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -46,7 +62,7 @@ jobs:
       - run: python -B scripts/release/version.py check
       - run: cargo +stable test --locked --release --bin highlight
       - run: cargo +stable build --locked --release --bin highlight
-      - name: Qualify both exact release assets
+      - name: Build installer without running it
         env:
           BEFORE: ${{ github.event.before }}
         run: |
@@ -57,34 +73,12 @@ jobs:
           python -B -c "from pathlib import Path; import sys; license=Path('LICENSE.md').read_bytes(); sys.exit(0 if license and license in Path('$app').read_bytes() else 'Missing embedded license')"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $hash = (Get-FileHash $app).Hash
-          python -m pip install Pillow==11.3.0
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          # Hosted runners are elevated. Run the existing qualification unchanged in the
-          # interactive user's limited token, not as a service or on the input desktop.
-          $argsLine = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}\packaging\build.ps1" -ExpectedSha256 {1} -Python "{2}"' -f $PWD,$hash,(Get-Command python).Source
-          $action = New-ScheduledTaskAction -Execute (Get-Command pwsh).Source -Argument $argsLine -WorkingDirectory $PWD.Path
-          $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
-          $task = 'Highlight-qualify-' + [guid]::NewGuid().ToString('N')
-          Register-ScheduledTask -TaskName $task -Principal $principal -Action $action | Out-Null
-          try {
-            $prior = (Get-ScheduledTaskInfo -TaskName $task).LastRunTime
-            Start-ScheduledTask -TaskName $task
-            $deadline = (Get-Date).AddMinutes(12)
-            do {
-              Start-Sleep -Seconds 1
-              $info = Get-ScheduledTaskInfo -TaskName $task
-              if ((Get-Date) -gt $deadline) { throw 'Package qualification timed out' }
-            } while ($info.LastRunTime -eq $prior -or (Get-ScheduledTask -TaskName $task).State -in 'Running','Queued')
-            if ($info.LastTaskResult -ne 0) { throw "Limited-token package qualification failed: $($info.LastTaskResult)" }
-          } finally {
-            Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue
-            Unregister-ScheduledTask -TaskName $task -Confirm:$false
-          }
-          if ((Get-FileHash $app).Hash -ne $hash) { throw 'Portable changed during qualification' }
+          & ./packaging/build.ps1 -ExpectedSha256 $hash
+          if ((Get-FileHash $app).Hash -ne $hash) { throw 'Portable changed during packaging' }
           python -B scripts/release/publish.py manifest
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: qualified-${{ github.run_attempt }}
+          name: candidate-${{ github.run_attempt }}
           path: |
             target/local-preview/current/highlight.exe
             target/local-preview/package/Highlight-Setup-x64.exe

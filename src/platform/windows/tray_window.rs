@@ -318,12 +318,11 @@ fn position(hwnd: HWND, anchor: RECT) -> io::Result<bool> {
 }
 
 fn show_positioned(hwnd: HWND) -> io::Result<()> {
-    // SAFETY: The popup remains live on this thread and no GPUI borrow spans the calls.
+    let affinity = STATE.with_borrow(|state| state.capture_privacy.tray_popup_affinity(state.active));
+    // Track the popup independently of the automation slot during exit fade.
+    super::capture_privacy::apply_control(hwnd, super::capture_privacy::CaptureControl::Tray, affinity)?;
+    // SAFETY: The popup remains live on this thread and no GPUI or STATE borrow spans the calls.
     unsafe {
-        // Exclude the popup, including its exit fade, from annotation captures.
-        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
-            return Err(io::Error::last_os_error());
-        }
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         if GetForegroundWindow() != hwnd {

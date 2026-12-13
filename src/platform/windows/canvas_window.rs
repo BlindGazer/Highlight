@@ -19,6 +19,84 @@ use windows_sys::Win32::{
     },
 };
 const WORK: u32 = WM_APP + 61;
+
+#[cfg(test)]
+#[test]
+#[ignore = "opens a synthetic GPUI canvas; no system input or capture"]
+fn gpui_canvas_keyboard_undo_before_and_after_release() {
+    use gpui::{Bounds, Keystroke, WindowBounds, px, size};
+    use std::rc::Rc;
+
+    let passed = Rc::new(Cell::new(false));
+    let result = passed.clone();
+    gpui::Application::new().run(move |cx| {
+        UI.replace(Some(cx.to_async()));
+        cx.open_window(
+            WindowOptions {
+                titlebar: None,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None, size(px(240.), px(160.)), cx,
+                ))),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let view = cx.new(|cx| MarkupCanvas::new(action, window, cx));
+                window.on_next_frame(move |window, cx| {
+                    let hwnd = settings_window::hwnd(window).expect("fixture HWND");
+                    let handle = window.window_handle().downcast::<MarkupCanvas>().unwrap();
+                    // SAFETY: Attach only to the fixture on its own GUI thread.
+                    assert_ne!(unsafe { SetWindowSubclass(hwnd, Some(proc), 1, 0) }, 0);
+                    VIEW.set(Some((handle, hwnd)));
+                    let a = Point { x: 10, y: 20 };
+                    let b = Point { x: 45, y: 20 };
+                    let c = Point { x: 70, y: 30 };
+                    let d = Point { x: 120, y: 35 };
+                    let begin = |start, end| STATE.with_borrow_mut(|s| {
+                        assert!(s.drawing.begin(Button::Primary, Tool::Freehand, s.style, start));
+                        assert!(s.drawing.drag(end));
+                    });
+                    STATE.with_borrow_mut(|s| {
+                        s.input = hwnd;
+                        s.active = true;
+                    });
+                    begin(a, b);
+                    action(CanvasAction::Up(Button::Primary, b, false));
+                    begin(c, d);
+                    let snapshot = || STATE.with_borrow(|s| {
+                        (s.drawing.has_gesture(), s.drawing.marks().map(|m| m.geometry.clone()).collect::<Vec<_>>())
+                    });
+                    let stroke = |start, end| crate::core::Geometry::Stroke(vec![start, end]);
+                    let press = |window: &mut gpui::Window, cx: &mut gpui::App, key| {
+                        assert!(window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx), "{key}");
+                    };
+                    assert_eq!(snapshot(), (true, vec![stroke(a, b), stroke(c, d)]));
+                    press(window, cx, "ctrl-z");
+                    assert_eq!(snapshot(), (false, vec![stroke(a, b)]));
+                    action(CanvasAction::Up(Button::Primary, d, false));
+                    assert_eq!(snapshot(), (false, vec![stroke(a, b)]));
+                    begin(c, d);
+                    action(CanvasAction::Up(Button::Primary, d, false));
+                    assert_eq!(snapshot(), (false, vec![stroke(a, b), stroke(c, d)]));
+                    press(window, cx, "ctrl-z");
+                    assert_eq!(snapshot(), (false, vec![stroke(a, b)]));
+                    press(window, cx, "ctrl-y");
+                    assert_eq!(snapshot(), (false, vec![stroke(a, b), stroke(c, d)]));
+                    STATE.with_borrow_mut(|s| {
+                        s.input = std::ptr::null_mut();
+                        s.active = false;
+                        s.drawing = Default::default();
+                    });
+                    window.remove_window();
+                    result.set(true);
+                    cx.quit();
+                });
+                view
+            },
+        ).unwrap();
+    });
+    UI.replace(None);
+    assert!(passed.get());
+}
 thread_local! {
  static VIEW:Cell<Option<(WindowHandle<MarkupCanvas>, HWND)>>=const{Cell::new(None)};
  static OWNER:Cell<Option<Button>>=const{Cell::new(None)};
@@ -27,9 +105,10 @@ thread_local! {
  static PICK:Cell<Option<Point>>=const{Cell::new(None)};
 }
 pub(super) fn create() -> gpui::Result<HWND> {
-    if let Some((_, h)) = VIEW.get() {
-        return Ok(h);
+    if VIEW.get().is_some() {
+        return Err(io::Error::other("Previous canvas is still registered").into());
     }
+    let session = ink_windows::session();
     let mut cx = UI
         .with_borrow(Clone::clone)
         .ok_or_else(|| io::Error::other("Canvas context unavailable"))?;
@@ -45,9 +124,13 @@ pub(super) fn create() -> gpui::Result<HWND> {
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
         },
-        |w, cx| {
+        move |w, cx| {
             w.on_window_should_close(cx, |_, _| false);
-            cx.new(|cx| MarkupCanvas::new(action, w, cx))
+            cx.new(|cx| MarkupCanvas::new(move |event| {
+                if ink_windows::session() == session {
+                    action(event);
+                }
+            }, w, cx))
         },
     )?;
     let hwnd = view
@@ -72,7 +155,6 @@ fn active(h: HWND) -> bool {
             && s.input == h
             && !s.camera_notice
             && s.color_dialog.is_null()
-            && !s.style_menu_open
     })
 }
 fn action(a: CanvasAction) {
@@ -115,7 +197,10 @@ fn action(a: CanvasAction) {
         CanvasAction::Up(b, p, shift) => {
             let r = s.drawing.release_with_aspect(b, p, shift);
             if r.is_some() {
-                OWNER.set(None)
+                OWNER.set(None);
+                if b == Button::Primary {
+                    super::observe_markup("release", &s.drawing);
+                }
             }
             r.unwrap_or(false)
         }
@@ -150,20 +235,31 @@ pub(super) fn refresh() -> gpui::Result<()> {
     }
     Ok(())
 }
+#[cfg(test)]
+pub(super) fn handle() -> Option<WindowHandle<MarkupCanvas>> {
+    VIEW.get().map(|(view, _)| view)
+}
+
+#[cfg(test)]
+pub(super) fn send_retired_escape(hwnd: HWND, generation: isize) {
+    // SAFETY: The lifecycle test targets only its own registered canvas.
+    unsafe { SendMessageW(hwnd, WORK, 2, generation) };
+}
+
 pub(super) fn owns(hwnd: HWND) -> bool {
     VIEW.get().is_some_and(|(_, h)| h == hwnd)
 }
-pub(super) fn reset() {
+pub(super) fn shutdown() {
     OWNER.set(None);
     PICK.set(None);
     DIRTY.set(false);
-    let _ = refresh();
-}
-pub(super) fn shutdown() {
-    if let Some((v, h)) = VIEW.take() {
-        unsafe { ShowWindow(h, SW_HIDE) };
+    if let Some((view, hwnd)) = VIEW.take() {
+        // SAFETY: This HWND belongs to the retiring view on the GUI thread.
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
         if let Some(mut cx) = UI.with_borrow(Clone::clone) {
-            let _ = v.update(&mut cx, |_, w, _| w.remove_window());
+            if let Err(error) = view.update(&mut cx, |_, window, _| window.remove_window()) {
+                eprintln!("Could not remove canvas: {error}");
+            }
         }
     }
 }
@@ -175,6 +271,7 @@ fn sample(h: HWND, p: Point, session: isize) {
             s.veil,
             s.panel,
             s.tip,
+            ink_windows::focus_hint_hwnd(),
             s.preferences,
             s.color_dialog,
             s.host,
@@ -197,6 +294,14 @@ fn sample(h: HWND, p: Point, session: isize) {
 }
 unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize, id: usize, _: usize) -> isize {
     unsafe {
+        // A retired HWND can still receive native callbacks until GPUI drops it.
+        // Those callbacks must not touch the next canvas's shared bridge state.
+        if m != WM_NCDESTROY && !owns(h) {
+            if matches!(m, WORK | super::CLOSE | WM_MOUSEFIRST..=WM_MOUSELAST | WM_KEYFIRST..=WM_KEYLAST) {
+                return 0;
+            }
+            return DefSubclassProc(h, m, w, l);
+        }
         match m {
             WORK => {
                 if l != ink_windows::session() || !active(h) {
@@ -223,10 +328,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize, id: usize, _
                         ink_windows::hide_picker_hint();
                     }
                     2 => {
-                        if super::save_before_escape(h) && active(h) && ink_windows::session() == l
-                        {
-                            super::request_overlay_close(h);
-                        }
+                        super::exit_markup_after_save(h, l, super::save_before_escape);
                     }
                     3 => {
                         if let Some(p) = PICK.take()
@@ -253,6 +355,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize, id: usize, _
             WM_DISPLAYCHANGE if STATE.with_borrow(|s| s.active && s.input == h) => {
                 super::request_overlay_close(h);
             }
+            WM_SETFOCUS => ink_windows::hide_focus_hint(),
             WM_KILLFOCUS => {
                 PICK.set(None);
                 if STATE.with_borrow_mut(|s| std::mem::take(&mut s.picking)) {
@@ -282,7 +385,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize, id: usize, _
                 IN_UP.set(true);
                 let r = DefSubclassProc(h, m, w, l);
                 IN_UP.set(false);
-                if OWNER.take().is_some() {
+                if owns(h) && OWNER.take().is_some() {
                     STATE.with_borrow_mut(|s| s.drawing.finish());
                 }
                 return r;

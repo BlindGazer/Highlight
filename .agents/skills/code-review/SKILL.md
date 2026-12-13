@@ -5,7 +5,7 @@ description: Technical criteria for the assigned Highlight Code Reviewer to revi
 
 # Code Review Criteria
 
-The assigned Code Reviewer examines the submission independently and writes the feature's `code-review.md`, not implementation changes. A request to review does not assign a new role. The [Developer skill](../developer-coding/SKILL.md) links to the shared engineering criteria below. For the independent gate and verdict authority see [Code Review](../../guides/handoff.md#code-review).
+When launched by the Developer, independently inspect the exact candidate under the [read-only candidate review](../../guides/delivery.md#candidate-handoff-before-task-closure). Return the verdict and evidence directly to the parent; write nothing, including reports, generated test output or handoffs. Do not fix findings or run a watch. In a separately assigned standalone session, write the review result and evidence in `.agents/.handoff/<key>/code-review.md` for the Analyst under [Role Handoffs](../../guides/handoff.md#role-handoffs). Do not edit product code, requirements or mockups. Standalone findings do not assign work to the Developer or replace a planned candidate review. A request to review does not assign a new role. The [Developer skill](../developer-coding/SKILL.md) links to the shared engineering criteria below. For the independent gate and verdict authority see [Code Review](../../guides/handoff.md#code-review).
 
 ## Scope
 

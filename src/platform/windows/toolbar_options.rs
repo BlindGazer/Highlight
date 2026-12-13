@@ -2,18 +2,51 @@
 use super::{STATE, UI, ink_windows as ink, panel, settings_window};
 use crate::ui::{
     toolbar::Button,
-    toolbar_options::{Event, Options},
+    toolbar_options::{DIMMING_HEIGHT, DIMMING_WIDTH, Event, Options},
 };
 use gpui::{AppContext, WindowHandle, WindowKind, WindowOptions};
-use std::{cell::Cell, io, num::NonZeroU8};
+use std::{cell::Cell, io};
 use windows_sys::Win32::UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetForegroundWindow};
 thread_local! {
  static ID:Cell<u64>=const{Cell::new(0)};
  static LIVE:Cell<Option<(Button,WindowHandle<Options>)>>=const{Cell::new(None)};
  static EXPLICIT:Cell<bool>=const{Cell::new(false)};
 }
+#[cfg(test)]
+pub(super) fn test_handle() -> Option<WindowHandle<Options>> {
+    LIVE.get().map(|(_, handle)| handle)
+}
+
 pub(super) fn expanded() -> Option<Button> {
     LIVE.get().map(|(b, _)| b)
+}
+
+pub(super) fn generation() -> Option<u64> {
+    LIVE.get().map(|_| ID.get())
+}
+
+pub(super) fn reflow(cx: &mut gpui::AsyncApp, generation: u64, toolbar: windows_sys::Win32::Foundation::HWND,
+    hidden: &[Button], work: Option<windows_sys::Win32::Foundation::RECT>,
+) {
+    let Some((anchor, handle)) = LIVE.get() else { return };
+    if ID.get() != generation || EXPLICIT.get() { return; }
+    let Some(hwnd) = handle.update(cx, |_, window, _| settings_window::hwnd(window)).ok().flatten() else { return };
+    if unsafe { GetForegroundWindow() != hwnd } || ID.get() != generation { return; }
+    let session = ink::session();
+    let anchor_changed = (anchor == Button::More) != hidden.contains(&Button::Dim);
+    if !anchor_changed {
+        let Some(work) = work else { return };
+        let Ok(button) = ink::toolbar_anchor(toolbar, anchor) else { return };
+        let dpi = unsafe { GetDpiForWindow(toolbar) };
+        let result = ink::reflow_dimming_client(hwnd, toolbar, button, work, dpi);
+        if result.is_ok() { return; }
+    }
+    if ink::session() != session || ID.get() != generation || EXPLICIT.get() { return; }
+    hide();
+    if ink::session() == session && STATE.with_borrow(|s| s.active) {
+        ink::refresh_toolbar();
+        ink::focus_toolbar(Button::Dim);
+    }
 }
 pub(super) fn hide() {
     ID.set(ID.get().wrapping_add(1));
@@ -28,7 +61,7 @@ fn queue(id: u64, e: Event) {
     if ID.get() != id || LIVE.get().is_none() {
         return;
     }
-    if matches!(e, Event::Width(_) | Event::Close) {
+    if matches!(e, Event::Close) {
         EXPLICIT.set(true)
     }
     let Some(cx) = UI.with_borrow(Clone::clone) else {
@@ -50,18 +83,12 @@ fn queue(id: u64, e: Event) {
             return;
         }
         match e {
-            Event::Width(n) => {
-                if let Some(n) = NonZeroU8::new(n) {
-                    STATE.with_borrow_mut(|s| s.style.width = n)
-                }
-            }
             Event::Preview(n) => {
                 super::preview_toolbar_dim(n);
                 return;
             }
             Event::Save(n) => {
-                let owner = STATE.with_borrow(|s| s.panel);
-                super::change_preferred_dim(owner, n);
+                super::change_preferred_dim(n);
                 return;
             }
             _ => (),
@@ -75,17 +102,19 @@ fn queue(id: u64, e: Event) {
         hide();
         ink::refresh_toolbar();
         if restore && STATE.with_borrow(|s| s.active) {
-            ink::focus_toolbar(b);
+            if b == Button::More {
+                if let Err(error) = ink::open_overflow(cx, Some(Button::Dim)) {
+                    super::show_ink_notice(crate::ui::startup_notice::Notice::InkMenuOpen, &error, ink::session(), b);
+                }
+            } else {
+                ink::focus_toolbar(b);
+            }
         }
     })
     .detach();
 }
-pub(super) fn open(button: Button) -> gpui::Result<()> {
-    let value = STATE.with_borrow(|s| match button {
-        Button::Width if s.active => Some(s.style.width.get()),
-        Button::Dim if s.active => Some(s.applied_dim),
-        _ => None,
-    });
+pub(super) fn open(button: Button, keyboard_focus: bool) -> gpui::Result<()> {
+    let value = STATE.with_borrow(|s| s.active.then_some(s.applied_dim));
     let Some(value) = value else { return Ok(()) };
     let toggle = expanded() == Some(button);
     hide();
@@ -97,8 +126,8 @@ pub(super) fn open(button: Button) -> gpui::Result<()> {
     let anchor_hwnd = ink::buttons_hwnd();
     let anchor = ink::toolbar_anchor(anchor_hwnd, button)?;
     let dpi = unsafe { GetDpiForWindow(anchor_hwnd) }.max(96);
-    let ((x, y, width, height), _) =
-        ink::popup_position(anchor, panel::scale(204, dpi), panel::scale(92, dpi))?;
+    let width = panel::scale(DIMMING_WIDTH, dpi);
+    let height = panel::scale(DIMMING_HEIGHT, dpi);
     let mut cx = UI
         .with_borrow(Clone::clone)
         .ok_or_else(|| io::Error::other("GPUI unavailable"))?;
@@ -120,13 +149,17 @@ pub(super) fn open(button: Button) -> gpui::Result<()> {
                 false
             });
             cx.new(|cx| {
+                cx.observe_window_appearance(w, |_: &mut Options, _, cx| cx.notify()).detach();
                 cx.observe_window_activation(w, move |_: &mut Options, w, _| {
                     if !w.is_window_active() {
                         queue(id, Event::Blur)
                     }
                 })
                 .detach();
-                Options::new(button, value, lang, move |e| queue(id, e), w, cx)
+                Options::new(value, lang, keyboard_focus, |window| {
+                    let hwnd = settings_window::hwnd(window)?;
+                    ink::client_screen_rect(hwnd).ok().map(|rect| rect.left as f32)
+                }, move |e| queue(id, e), w, cx)
             })
         },
     )?;
@@ -139,7 +172,7 @@ pub(super) fn open(button: Button) -> gpui::Result<()> {
         let hwnd = h
             .update(&mut cx, |_, w, _| settings_window::hwnd(w))?
             .ok_or_else(|| io::Error::other("Missing GPUI window"))?;
-        ink::place(hwnd, x, y, width, height, true)?;
+        ink::place_dimming_client(hwnd, anchor_hwnd, anchor, width, height, dpi)?;
         Ok(())
     })();
     if result.is_err() && ID.get() == id {

@@ -46,10 +46,25 @@ function Assert-Directory($path) {
 function Draft-Record([bool]$create) {
  [HighlightFixtureNtfs]::Record($draft,$true,$true,$create) + [HighlightFixtureNtfs]::Record($image,$false,$true,$create)
 }
+# Top-down BGRA32, opaque white with black one-pixel guides and the letters HI.
+function New-ReferenceBmp {
+ $w=1024; $h=512; $bytes=[byte[]]::new(54+4*$w*$h)
+ $bytes[0]=66; $bytes[1]=77
+ foreach($pair in @(@(2,$bytes.Length),@(10,54),@(14,40),@(18,$w),@(22,(-$h)),@(34,(4*$w*$h)))) { [BitConverter]::GetBytes([int]$pair[1]).CopyTo($bytes,$pair[0]) }
+ $bytes[26]=1; $bytes[28]=32; $white=[byte[]](255,255,255,255); $white.CopyTo($bytes,54); for($n=4;$n -lt $bytes.Length-54;$n*=2){[Array]::Copy($bytes,54,$bytes,54+$n,[Math]::Min($n,$bytes.Length-54-$n))}
+ function Ink($x,$y) { $i=54+4*($x+$w*$y); $bytes[$i]=$bytes[$i+1]=$bytes[$i+2]=0 }
+ for($x=16;$x -lt 1008;$x++){ Ink $x 32; Ink $x 479 }
+ for($y=32;$y -le 479;$y++){ Ink 16 $y; Ink 1007 $y }
+ for($i=0;$i -lt 384;$i++){ Ink (560+$i) (64+$i) }
+ $rows='10001011111','10001000100','10001000100','11111000100','10001000100','10001000100','10001011111'
+ for($y=0;$y -lt 7;$y++){for($x=0;$x -lt 11;$x++){if($rows[$y][$x] -eq '1'){for($j=0;$j -lt 18;$j++){for($k=0;$k -lt 18;$k++){ Ink (128+18*$x+$k) (180+18*$y+$j) }}}}}
+ return ,$bytes
+}
 Assert-Directory $temp
 if ($VerifyOnly) {
  Assert-Directory $db; Assert-Directory $draft
  if (([IO.File]::GetAttributes($receipt) -band [IO.FileAttributes]::ReparsePoint) -or [IO.FileInfo]::new($receipt).Length -ne 152 -or [IO.File]::ReadAllText($receipt) -cne (Draft-Record $false)) { throw 'Draft ownership changed' }
+ if ((Get-FileHash -LiteralPath $image).Hash -ne 'EF709CC1FA66073E52892B2506AF6F97B32140422B2B72A8AD2AD29240493BB0') { throw 'Unexpected reference pixels or BMP header' }
  return
 }
 if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $key)) { throw 'Existing fixture' }
@@ -63,9 +78,7 @@ for ($i=0; $i -lt $names.Length; $i++) {
 $value = if ($Disabled) { '' } else { $draft }
 [IO.File]::WriteAllBytes("$db\draft-folder.bin",[Text.Encoding]::Unicode.GetBytes($value))
 [IO.File]::WriteAllText("$db\dimming.txt",'37')
-# 54-byte BMP header (2x2 top-down, BGRA32) followed by four pixels.
-$bmp = '424d4600000000000000360000002800000002000000feffffff010020000000000010000000000000000000000000000000000000008040100010c0ff0000c020006030d000'
-[IO.File]::WriteAllBytes($image,[Convert]::FromHexString($bmp))
+[IO.File]::WriteAllBytes($image,(New-ReferenceBmp))
 [IO.File]::WriteAllText($receipt,(Draft-Record $true),[Text.Encoding]::ASCII)
 $namespace = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Highlight.Setup.Tests'); $namespace.Dispose()
 $null = New-Item -Path $key
