@@ -1,7 +1,6 @@
 //! Real GPUI Dimming window; endpoint events and single-window samples stay in memory.
 use super::*;
 use crate::ui::toolbar_options::Event;
-use gpui::AppContext;
 use std::{cell::{Cell, RefCell}, rc::Rc};
 
 #[derive(Debug)]
@@ -119,7 +118,7 @@ fn source(hwnd: HWND, expected: u32) -> io::Result<Source> {
     need(owned(hwnd, std::process::id()) && unsafe {
         IsWindowVisible(hwnd) != 0 && GetForegroundWindow() == hwnd
             && GetWindowDisplayAffinity(hwnd, &mut affinity) != 0 && affinity == expected
-            && DwmGetWindowAttribute(hwnd, 9, &mut d, std::mem::size_of::<RECT>() as u32) == 0
+            && window_cloak::frame_bounds(hwnd, &mut d)
             && GetClientRect(hwnd, &mut c) != 0 && ClientToScreen(hwnd, &mut a) != 0
     }, "fixture HWND lost ownership, activation, affinity or bounds")?;
     let dpi = unsafe { GetDpiForWindow(hwnd) };

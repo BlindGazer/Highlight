@@ -1,4 +1,4 @@
-//! Draft capture keeps the annotation canvas and dimming veil in the frame.
+//! Capture the screen under the annotation canvas, retaining the dimming veil.
 use std::io;
 use windows_sys::{
     Win32::{
@@ -10,6 +10,38 @@ use windows_sys::{
 };
 
 use super::{paint, settings_window, window_cloak};
+
+pub(super) fn screenshot(input: HWND, veil: HWND, include_controls: bool) -> io::Result<paint::Frame> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow};
+    let area = draft_area(input, settings_window::picker_open)?;
+    let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: input is the current canvas HWND and monitor points to writable storage.
+    let source = unsafe { MonitorFromWindow(input, MONITOR_DEFAULTTONULL) };
+    if source.is_null() || unsafe { GetMonitorInfoW(source, &mut monitor) } == 0 {
+        return Err(io::Error::other("Не найден монитор разметки"));
+    }
+    paint::checked_capture_area(area, Some(monitor.rcMonitor))?;
+    screenshot_layers(include_controls, &[input, veil], area, &window_cloak::Dwm,
+        || capture_windows(area), || window_rect(veil), || paint::capture_frame(input, Some(area)))
+}
+
+fn screenshot_layers(
+    include_controls: bool,
+    required: &[HWND; 2],
+    area: RECT,
+    ops: &impl window_cloak::CloakOps,
+    snapshot: impl FnOnce() -> io::Result<Vec<HWND>>,
+    veil_rect: impl FnMut() -> io::Result<RECT>,
+    read: impl FnOnce() -> io::Result<paint::Frame>,
+) -> io::Result<paint::Frame> {
+    if include_controls {
+        read_covered_draft(area, veil_rect, read)
+    } else {
+        // BitBlt documents layered-window capture, not exclusion semantics for
+        // all our controls. Reuse the draft path's verified cloak and restore.
+        capture_cloaked_draft(required, area, ops, snapshot, veil_rect, read)
+    }
+}
 
 pub(super) fn capture(input: HWND, veil: HWND, cloak_controls: bool) -> io::Result<paint::Frame> {
     capture_for_policy(cloak_controls, || paint::capture_frame(input, None), || {
@@ -157,8 +189,8 @@ mod tests {
     fn window(id: usize) -> HWND { id as HWND }
 
     #[test]
-    fn draft_capture_bmp_matches_clean_scene_in_both_screenshot_modes() {
-        use super::super::{capture_privacy::CapturePrivacy, drafts};
+    fn draft_capture_png_matches_clean_scene_in_both_screenshot_modes() {
+        use super::super::{capture_privacy::CapturePrivacy, png_frame, screenshot};
         use std::cell::Cell;
 
         const CANVAS: usize = 1;
@@ -205,7 +237,7 @@ mod tests {
             }
         }
 
-        fn bmp(scene: &Scene, policy: CapturePrivacy, omit_panel_from_snapshot: bool) -> Vec<u8> {
+        fn png(scene: &Scene, policy: CapturePrivacy, omit_panel_from_snapshot: bool) -> Vec<u8> {
             let required = [window(CANVAS), window(VEIL)];
             let frame = capture_for_policy(policy.draft_needs_cloaking(), || scene.read(None), || {
                 capture_cloaked_draft(&required, AREA, scene, || {
@@ -216,45 +248,53 @@ mod tests {
             }).unwrap();
             assert!(!scene.panel_cloaked.get(), "capture left the panel hidden");
             let mut bytes = Vec::new();
-            drafts::bmp(&mut bytes, frame.width, frame.height, &frame.pixels).unwrap();
+            png_frame::encode(&mut bytes, frame.width, frame.height, &frame.pixels).unwrap();
             bytes
-        }
-
-        fn decode(bytes: &[u8]) -> Vec<u32> {
-            let i32_at = |i| i32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
-            assert_eq!(&bytes[..2], b"BM");
-            assert_eq!((i32_at(2) as usize, i32_at(14)), (bytes.len(), 40));
-            assert_eq!((i32_at(18), i32_at(22), i32_at(30)), (3, -2, 0));
-            assert_eq!(&bytes[26..30], &[1, 0, 32, 0]);
-            let data = &bytes[i32_at(10) as usize..];
-            assert_eq!(data.len(), 24);
-            data.chunks_exact(4).map(|b| {
-                assert_eq!(b[3], 0);
-                u32::from_be_bytes([0, b[2], b[1], b[0]])
-            }).collect()
         }
 
         // Independent literals, not a second invocation of Scene::read.
         let expected = [0x402010, 0x14db5f, 0x203050, 0x102030, 0x502010, 0x304050];
-        let mut clean_bmps = Vec::new();
         for (diagnostic, policy) in [(false, CapturePrivacy::default()),
             (true, CapturePrivacy::including_controls_for_test())] {
             let scene = Scene { panel_excluded: !diagnostic, panel_cloaked: Cell::new(false), cloak_changes: Cell::new(0) };
-            let clean = bmp(&scene, policy, false);
-            assert_eq!(decode(&clean), expected);
+            let clean = png(&scene, policy, false);
+            png_frame::assert_frame(&clean, 3, 2, &expected);
             assert_eq!(scene.cloak_changes.get(), if diagnostic { 2 } else { 0 });
-            clean_bmps.push(clean);
 
             // Simulate a missed panel in the diagnostic snapshot, or a panel
             // whose normal affinity did not exclude it in ordinary capture.
             let leaky = Scene { panel_excluded: false, panel_cloaked: Cell::new(false), cloak_changes: Cell::new(0) };
-            let contaminated = decode(&bmp(&leaky, policy, diagnostic));
+            let contaminated = png(&leaky, policy, diagnostic);
             let mut with_panel = expected;
             with_panel[1..3].fill(PANEL_RGB);
-            assert_eq!(contaminated, with_panel);
-            assert_ne!(contaminated, expected);
+            png_frame::assert_frame(&contaminated, 3, 2, &with_panel);
+
+            // Feed the same visible panel to both camera modes. Unlike a draft,
+            // a diagnostic photo must retain the panel, but never the dialog.
+            let visible = Scene { panel_excluded: false, panel_cloaked: Cell::new(false), cloak_changes: Cell::new(0) };
+            let dialog = Cell::new(false);
+            let mut photo = Vec::new();
+            let (include, uncertain) = policy.setting_state();
+            assert!(!uncertain);
+            screenshot::save(
+                || screenshot_layers(include, &[window(CANVAS), window(VEIL)], AREA, &visible,
+                    || Ok(vec![window(PANEL), window(VEIL), window(CANVAS)]), || Ok(AREA), || {
+                        let mut frame = visible.read(Some(AREA))?;
+                        if dialog.get() { frame.pixels.fill(0x112233); }
+                        Ok(frame)
+                    }),
+                || { assert!(!visible.panel_cloaked.get()); Ok(true) },
+                || {
+                    dialog.set(true);
+                    Ok(Some(screenshot::Destination::new(std::env::temp_dir().join("photo.png"), None)))
+                },
+                |_, frame| png_frame::encode(&mut photo, frame.width, frame.height, &frame.pixels),
+                |_| Ok(()),
+            ).unwrap();
+            assert!(dialog.get());
+            assert_eq!(visible.cloak_changes.get(), if diagnostic { 0 } else { 2 });
+            png_frame::assert_frame(&photo, 3, 2, if diagnostic { &with_panel } else { &expected });
         }
-        assert_eq!(clean_bmps[0], clean_bmps[1]);
     }
 
     #[test]
@@ -306,7 +346,7 @@ mod tests {
             let frame: io::Result<()> = capture_for_policy(true, || panic!("must not fall back to the ordinary route"), || {
                 paint::checked_capture_area(current, Some(area)).map(|_| panic!("must not read an unchecked crop"))
             });
-            assert_eq!(frame.unwrap_err().to_string(), "Область разметки изменилась до захвата черновика");
+            assert_eq!(frame.unwrap_err().to_string(), "Область разметки изменилась до захвата кадра");
             assert_eq!(edges(paint::checked_capture_area(current, None).unwrap()), edges(current));
         }
     }

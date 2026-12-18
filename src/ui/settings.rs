@@ -1,15 +1,22 @@
 use std::{io, path::PathBuf};
 
 use gpui::{
-    App, Context, Div, FocusHandle, FontWeight, Hsla, Render, ScrollHandle, Stateful, Window,
-    WindowAppearance, WindowControlArea, div, prelude::*, px, rgb, svg,
+    Context, Div, FocusHandle, FontWeight, Hsla, PathBuilder, PathStyle, Render, ScrollHandle,
+    Stateful, Window, WindowAppearance, WindowControlArea, canvas, div, point, prelude::*, px, rgb,
+    svg,
 };
+use lyon_tessellation::{LineCap, LineJoin, StrokeOptions};
 
 use super::automation_geometry::{AutomationBounds, AutomationClientSize, automation_geometry};
 
 #[path = "settings_capture.rs"]
 mod capture;
 pub(crate) use capture::{CaptureCard, CaptureSnapshot};
+#[path = "settings_gallery.rs"]
+mod gallery;
+pub(crate) use gallery::LoadGalleryPage;
+#[cfg(test)]
+pub(crate) use gallery::check_visible_page;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Language(pub(crate) bool);
@@ -41,6 +48,58 @@ enum Operation {
     Open,
     Clear,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CommandFailure {
+    Changed,
+    Partial(io::ErrorKind),
+    Viewer,
+    Dispatch,
+    Io(io::ErrorKind),
+}
+
+impl Operation {
+    fn error_copy(self, failure: CommandFailure, language: Language) -> (&'static str, &'static str) {
+        use io::ErrorKind::*;
+        use CommandFailure::*;
+        let t = |ru, en| language.text(ru, en);
+        let title = match self {
+            Self::Open => t("Не удалось открыть черновик", "Couldn’t open the draft"),
+            Self::Clear => t("Не удалось удалить черновики", "Couldn’t delete drafts"),
+            Self::Folder => t("Не удалось сохранить настройки", "Couldn’t save settings"),
+        };
+        let detail = match (self, failure) {
+            (_, Dispatch) => t("Команда недоступна. Снова откройте настройки и повторите.", "The command is unavailable. Reopen Settings and try again."),
+            (_, Changed) => t("Список черновиков изменился. Проверьте его и повторите.", "The draft list changed. Review it and try again."),
+            (_, Partial(PermissionDenied)) => t("Очистка выполнена частично: доступ запрещён. Проверьте разрешения и оставшиеся файлы.", "Cleanup was incomplete: access was denied. Check permissions and the remaining files."),
+            (_, Partial(ResourceBusy)) => t("Очистка выполнена частично: файл занят. Закройте его и проверьте оставшиеся файлы.", "Cleanup was incomplete: a file is in use. Close it and review the remaining files."),
+            (_, Partial(NotFound)) => t("Очистка выполнена частично: файл не найден. Проверьте оставшиеся файлы.", "Cleanup was incomplete: a file wasn’t found. Review the remaining files."),
+            (_, Partial(StorageFull)) => t("Очистка выполнена частично: на диске нет места. Освободите место и проверьте оставшиеся файлы.", "Cleanup was incomplete: the drive is full. Free up space and review the remaining files."),
+            (_, Partial(_)) => t("Не все файлы удалось удалить. Проверьте оставшиеся файлы и повторите.", "Some files couldn’t be deleted. Review the remaining files and try again."),
+            (_, Viewer) => t("Windows не удалось открыть файл. Проверьте приложение по умолчанию.", "Windows couldn’t open the file. Check the default app."),
+            (_, Io(PermissionDenied)) => t("Доступ запрещён. Проверьте разрешения и повторите.", "Access was denied. Check permissions and try again."),
+            (_, Io(StorageFull)) => t("На диске нет свободного места. Освободите место и повторите.", "The drive is full. Free up space and try again."),
+            (_, Io(ResourceBusy)) => t("Файл занят. Закройте его и повторите.", "The file is in use. Close it and try again."),
+            (_, Io(NotFound)) => t("Файл или папка не найдены. Проверьте путь и повторите.", "The file or folder wasn’t found. Check the path and try again."),
+            (Self::Open, Io(InvalidData)) => t("Не удалось подтвердить подлинность черновика. Проверьте исходный файл.", "The draft couldn’t be verified. Check the original file."),
+            (Self::Open, Io(_)) => t("Не удалось прочитать черновик. Проверьте доступ к файлу.", "The draft couldn’t be read. Check file access."),
+            (Self::Clear, Io(InvalidData)) => t("Не удалось проверить черновики. Проверьте папку и повторите.", "The drafts couldn’t be verified. Check the folder and try again."),
+            (Self::Clear, Io(_)) => t("Файлы недоступны для удаления. Проверьте папку и повторите.", "Files are unavailable for deletion. Check the folder and try again."),
+            (Self::Folder, Io(InvalidInput)) => t("Папка не подходит. Выберите локальную папку вне служебного каталога Highlight.", "This folder can’t be used. Choose a local folder outside Highlight’s state directory."),
+            (Self::Folder, Io(InvalidData | NotADirectory)) => t("Не удалось проверить настройки. Убедитесь, что settings — папка, а draft-folder.bin — обычный файл.", "Settings couldn’t be verified. Check that settings is a folder and draft-folder.bin is a regular file."),
+            (Self::Folder, Io(_)) => t("Не удалось записать настройку. Проверьте папку настроек и повторите.", "The setting couldn’t be written. Check the settings folder and try again."),
+        };
+        (title, detail)
+    }
+}
+
+fn begin_confirmation(folder: &DraftFolder, trash_hovered: &mut bool) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let snapshot = folder.snapshot()?;
+    // The confirmation replaces the entire card, so the trash button may
+    // never receive a hover-exit event before it is mounted again.
+    *trash_hovered = false;
+    Some(snapshot)
+}
 fn resolve_confirmation(
     snapshot: &mut Option<(PathBuf, Vec<PathBuf>)>,
     delete: bool,
@@ -48,6 +107,9 @@ fn resolve_confirmation(
     let (folder, paths) = snapshot.take()?;
     delete.then_some(SettingsCommand::Clear(folder, paths))
 }
+// Approved G1 viewport. The grid breakpoints below are content widths.
+pub(crate) const MIN_SETTINGS_WIDTH: f32 = 264.;
+
 fn columns(width: f32) -> usize {
     if width <= 235. {
         1
@@ -212,9 +274,10 @@ fn folder_command_presentation_matches_action_state() {
 pub(crate) struct Settings {
     language: Language,
     folder: DraftFolder,
-    error: Option<io::ErrorKind>,
+    error: Option<CommandFailure>,
     busy: bool,
     trash: FocusHandle,
+    trash_hovered: bool,
     cancel: FocusHandle,
     confirm: FocusHandle,
     tiles: Vec<FocusHandle>,
@@ -223,7 +286,11 @@ pub(crate) struct Settings {
     operation: Operation,
     choose: FocusHandle,
     disable: FocusHandle,
+    caption_focus: [FocusHandle; 3],
+    caption_action: fn(&Window, CaptionAction),
+    gallery: Option<gallery::GalleryPreview>,
     scroll: ScrollHandle,
+    capture_viewport: Option<gpui::Size<gpui::Pixels>>,
     dispatch: fn(SettingsCommand) -> bool,
     update_automation: Box<dyn Fn([AutomationButton; 3])>,
     automation_client_size: AutomationClientSize,
@@ -243,16 +310,18 @@ impl Settings {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let choose = cx.focus_handle().tab_stop(true).tab_index(1);
-        let disable = cx.focus_handle().tab_stop(true).tab_index(2);
+        let choose = cx.focus_handle().tab_stop(true).tab_index(4);
+        let disable = cx.focus_handle().tab_stop(true).tab_index(5);
         window.focus(&choose);
         Self {
-            trash: cx.focus_handle().tab_stop(true).tab_index(3),
+            trash: cx.focus_handle().tab_stop(true).tab_index(6),
+            trash_hovered: false,
             cancel: cx.focus_handle(),
             confirm: cx.focus_handle(),
             tiles: Self::handles(&folder, cx),
             confirmation: None,
             reveal_confirmation_focus: false,
+            capture_viewport: None,
             operation: Operation::Folder,
             language,
             folder,
@@ -260,6 +329,9 @@ impl Settings {
             busy: false,
             choose,
             disable,
+            caption_focus: [1, 2, 3].map(|index| cx.focus_handle().tab_stop(true).tab_index(index)),
+            caption_action: |_, _| {},
+            gallery: None,
             scroll: ScrollHandle::new(),
             dispatch,
             update_automation,
@@ -271,6 +343,16 @@ impl Settings {
         }
     }
 
+    pub(crate) fn with_caption_action(mut self, action: fn(&Window, CaptionAction)) -> Self {
+        self.caption_action = action;
+        self
+    }
+
+    pub(crate) fn with_gallery_loader(mut self, loader: LoadGalleryPage, budget: usize) -> Self {
+        self.gallery = Some(gallery::GalleryPreview::new(loader, budget));
+        self
+    }
+
     fn handles(folder: &DraftFolder, cx: &Context<Self>) -> Vec<FocusHandle> {
         folder
             .tiles()
@@ -279,11 +361,16 @@ impl Settings {
             .map(|(index, _)| {
                 cx.focus_handle()
                     .tab_stop(true)
-                    .tab_index(4 + index as isize)
+                    .tab_index(7 + index as isize)
             })
             .collect()
     }
     fn replace(&mut self, folder: DraftFolder, window: &mut Window, cx: &Context<Self>) {
+        // An asynchronous folder snapshot can move the capture section.
+        self.capture_viewport = None;
+        if let Some(gallery) = &mut self.gallery {
+            gallery.invalidate();
+        }
         if self
             .folder
             .tiles()
@@ -323,11 +410,11 @@ impl Settings {
     pub(crate) fn finish(
         &mut self,
         folder: DraftFolder,
-        result: io::Result<()>,
+        result: Result<(), CommandFailure>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.error = result.err().map(|error| error.kind());
+        self.error = result.err();
         self.busy = false;
         self.replace(folder, window, cx);
         if self.folder.path().is_none() && self.disable.is_focused(window) {
@@ -379,12 +466,7 @@ impl Settings {
         if let Some(card) = &mut self.capture {
             card.sync(state, result, window);
             if result || state.2.is_some() {
-                let scroll = self.scroll.clone();
-                // A reopened window has no scroll extent until its first layout.
-                window.on_next_frame(move |window, _| {
-                    scroll.scroll_to_bottom();
-                    window.refresh();
-                });
+                self.capture_viewport = None;
             }
             self.publish_automation(window);
             cx.notify();
@@ -399,13 +481,13 @@ impl Settings {
         }
     }
 
-    pub(crate) fn focus_capture(&self, retry: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(crate) fn focus_capture(&mut self, retry: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.busy || self.confirmation.is_some() { return false; }
         let Some(focus) = self.capture.as_ref().and_then(|card| card.focus_target(retry)) else {
             return false;
         };
         window.focus(focus);
-        self.scroll.scroll_to_bottom();
+        self.capture_viewport = None;
         self.publish_automation(window);
         cx.notify();
         focus.is_focused(window)
@@ -445,7 +527,8 @@ impl Settings {
             FolderCommand::Choose => SettingsCommand::Choose,
             FolderCommand::Disable => SettingsCommand::Disable,
             FolderCommand::RequestClear => {
-                self.confirmation = self.folder.snapshot();
+                self.confirmation = begin_confirmation(&self.folder, &mut self.trash_hovered);
+                if self.confirmation.is_none() { return; }
                 self.scroll.scroll_to_item(0);
                 self.focus_confirmation(false, window, cx);
                 self.publish_automation(window);
@@ -469,7 +552,7 @@ impl Settings {
         self.publish_automation(window);
         if !(self.dispatch)(command) {
             self.busy = false;
-            self.error = Some(io::ErrorKind::Other);
+            self.error = Some(CommandFailure::Dispatch);
             self.publish_automation(window);
         }
         cx.notify();
@@ -489,8 +572,7 @@ impl Settings {
     fn confirmation_card(&self, folder: &std::path::Path, paths: &[PathBuf], colors: Colors,
         window: &Window, cx: &mut Context<Self>, reveal: bool) -> Div {
         let text = |ru, en| self.language.text(ru, en);
-        let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
-        let focus_color = if colors.contrast { colors.ink } else { rgb(if dark { 0xffffff } else { 0x111111 }).into() };
+        let focus_color = colors.focus(window);
         let actions = div().flex().flex_wrap().justify_end().gap(px(6.)).children([
             (true, "confirm", text("Удалить", "Delete"), &self.confirm),
             (false, "cancel", text("Отмена", "Cancel"), &self.cancel),
@@ -499,10 +581,8 @@ impl Settings {
                 .px(px(9.)).py(px(4.)).text_size(px(12.))
                 .rounded(px(5.)).border_1().border_color(colors.stroke).bg(colors.card)
                 .hover(move |style| style.bg(colors.hover))
-                .active(move |style| if colors.contrast { style.border_dashed() } else { style.bg(colors.pressed) })
-                .when(focus.is_focused(window), |button| button.child(div().absolute()
-                    .top(px(-1.)).right(px(-1.)).bottom(px(-1.)).left(px(-1.))
-                    .rounded(px(5.)).border_2().border_color(focus_color)))
+                .active(move |style| colors.pressed_style(style))
+                .when(focus.is_focused(window), |button| button.child(focus_outline(focus_color)))
                 .child(label)
                 .on_click(cx.listener(move |view, event, w, cx| {
                     if matches!(event, gpui::ClickEvent::Mouse(_)) { view.answer(yes, w, cx); }
@@ -583,7 +663,7 @@ impl Settings {
         self.publish_automation(w);
         cx.notify();
     }
-    fn button(&self, command: FolderCommand, colors: Colors, cx: &Context<Self>) -> Stateful<Div> {
+    fn button(&self, command: FolderCommand, colors: Colors, window: &Window, cx: &Context<Self>) -> Stateful<Div> {
         let FolderButton { id, name, enabled } = self.presentation(command);
         let focus = match command {
             FolderCommand::Choose => &self.choose,
@@ -592,11 +672,12 @@ impl Settings {
         };
         div()
             .id(id)
+            .relative()
             .flex_none()
             .px(px(8.))
             .py(px(4.))
             .text_size(px(12.))
-            .rounded(px(4.))
+            .rounded(px(5.))
             .border_1()
             .border_color(colors.stroke)
             .child(name)
@@ -619,14 +700,8 @@ impl Settings {
                             e.bg(colors.hover)
                         }
                     })
-                    .active(move |e| {
-                        if colors.contrast {
-                            e.border_dashed()
-                        } else {
-                            e.bg(colors.pressed)
-                        }
-                    })
-                    .focus(move |e| e.border_color(colors.ink))
+                    .active(move |e| colors.pressed_style(e))
+                    .when(focus.is_focused(window), |e| e.child(focus_outline(colors.focus(window))))
                     .on_any_mouse_down(cx.listener(move |view, _, window, _| {
                         // GPUI 0.2.2 dispatches bubble listeners in reverse order.
                         // Perform the same default focus here so the snapshot is
@@ -651,6 +726,28 @@ impl Settings {
     }
 }
 
+// Paint inside the outer edge of the one-DIP border without moving content.
+fn focus_outline(color: Hsla) -> Div {
+    div().absolute().top(px(-1.)).right(px(-1.)).bottom(px(-1.)).left(px(-1.))
+        .rounded(px(5.)).border_2().border_color(color)
+}
+
+const TILE_GROUP: &str = "draft-tile";
+
+// GPUI clips children to rectangles. Cover just the corners of the 16:9
+// viewport, not those of a portrait or panorama fitted inside it. The inner
+// edge of this border is flush with the viewport and has radius 5 - 2 = 3 DIP.
+fn preview_frame(colors: Colors, busy: bool) -> Stateful<Div> {
+    let inset = px(-2.);
+    div().id("preview-frame").absolute()
+        .top(inset).right(inset).bottom(inset).left(inset)
+        .rounded(px(5.)).border_2().border_color(colors.card)
+        .when(!busy, |frame| frame.group_hover(TILE_GROUP, |style| style.border_color(colors.hover)))
+        .when(!busy && !colors.contrast, |frame| {
+            frame.group_active(TILE_GROUP, |style| style.border_color(colors.pressed))
+        })
+}
+
 #[derive(Clone, Copy)]
 struct Colors {
     base: Hsla,
@@ -665,6 +762,15 @@ struct Colors {
 }
 
 impl Colors {
+    fn focus(self, window: &Window) -> Hsla {
+        let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+        if self.contrast { self.ink } else { rgb(if dark { 0xffffff } else { 0x111111 }).into() }
+    }
+
+    fn pressed_style(self, style: gpui::StyleRefinement) -> gpui::StyleRefinement {
+        if self.contrast { style.border_color(self.ink).border_dashed() } else { style.bg(self.pressed) }
+    }
+
     fn standard(appearance: WindowAppearance) -> Self {
         let values = match appearance {
             WindowAppearance::Dark | WindowAppearance::VibrantDark => [
@@ -688,6 +794,68 @@ impl Colors {
             contrast: false,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptionGlyph {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CaptionAction {
+    Minimize,
+    ToggleMaximize,
+    Close,
+}
+
+impl CaptionAction {
+    const ORDER: [Self; 3] = [Self::Minimize, Self::ToggleMaximize, Self::Close];
+}
+
+type CaptionOutline = (&'static [(f32, f32)], bool);
+
+impl CaptionGlyph {
+    // The SVG paths of the approved r3 settings header, in a 16 DIP viewbox.
+    fn outlines(self) -> &'static [CaptionOutline] {
+        match self {
+            Self::Minimize => &[(&[(1.75, 8.), (14.25, 8.)], false)],
+            Self::Maximize => &[(&[(1.75, 1.75), (14.25, 1.75), (14.25, 14.25), (1.75, 14.25)], true)],
+            Self::Restore => &[
+                (&[(5., 4.5), (5., 2.), (14., 2.), (14., 11.), (11.5, 11.)], false),
+                (&[(2., 5.), (11., 5.), (11., 14.), (2., 14.)], true),
+            ],
+            Self::Close => &[(&[(2., 2.), (14., 14.)], false), (&[(14., 2.), (2., 14.)], false)],
+        }
+    }
+}
+
+fn caption_controls(maximized: bool) -> [(&'static str, CaptionGlyph, WindowControlArea); 3] {
+    use CaptionGlyph::*;
+    [
+        ("min", Minimize, WindowControlArea::Min),
+        ("max", if maximized { Restore } else { Maximize }, WindowControlArea::Max),
+        ("close", Close, WindowControlArea::Close),
+    ]
+}
+
+fn caption_glyph(glyph: CaptionGlyph) -> impl IntoElement {
+    canvas(|_, _, _| (), move |bounds, (), window, _| {
+        let stroke = StrokeOptions::default()
+            .with_line_width(1.5)
+            .with_line_cap(LineCap::Round)
+            .with_line_join(LineJoin::Round);
+        let mut path = PathBuilder::stroke(px(1.5)).with_style(PathStyle::Stroke(stroke));
+        for &(vertices, closed) in glyph.outlines() {
+            let vertices: Vec<_> = vertices.iter().map(|&(x, y)| bounds.origin + point(px(x), px(y))).collect();
+            path.add_polygon(&vertices, closed);
+        }
+        if let Ok(path) = path.build() {
+            window.paint_path(path, window.text_style().color);
+        }
+    }).size(px(16.))
 }
 
 fn section(label: &'static str) -> Div {
@@ -772,6 +940,8 @@ impl Render for Settings {
         let path = self.folder.path().map(path_label);
         let count = self.folder.count();
         let trash = self.presentation(FolderCommand::RequestClear);
+        let focus_color = colors.focus(window);
+        let narrow = window.viewport_size().width <= px(440.);
         let folder_title = text("Папка черновиков", "Draft folder");
         let folder_info = div()
             .flex()
@@ -789,33 +959,31 @@ impl Render for Settings {
         let actions = div()
             .flex()
             .flex_wrap()
+            .flex_none()
+            .when(narrow, |e| e.w_full().justify_end())
             .gap(px(6.))
-            .child(self.button(FolderCommand::Choose, colors, cx))
-            .child(self.button(FolderCommand::Disable, colors, cx));
+            .child(self.button(FolderCommand::Choose, colors, window, cx))
+            .child(self.button(FolderCommand::Disable, colors, window, cx));
+        let folder_row = div().flex().items_center().gap(px(8.)).min_w_0()
+            .when(narrow, |e| e.w_full()).when(!narrow, |e| e.flex_1())
+            .child(svg().path("folder.svg").size(px(24.)).flex_none().text_color(colors.ink))
+            .child(folder_info);
+        let header = div().flex().items_center().gap(px(8.)).px(px(10.)).py(px(9.))
+            .when(narrow, |e| e.flex_col()).child(folder_row).child(actions);
+        #[cfg(test)]
+        let header = header.on_children_prepainted(|bounds, _, _| {
+            gallery_resize_test::FOLDER_ROWS.replace(bounds.to_vec());
+        });
         let card = div()
+            .flex_none()
             .rounded(px(8.))
             .border_1()
             .border_color(colors.stroke)
             .bg(colors.card)
+            .child(header)
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(10.))
-                    .py(px(9.))
-                    .child(
-                        svg()
-                            .path("folder.svg")
-                            .size(px(24.))
-                            .flex_none()
-                            .text_color(colors.ink),
-                    )
-                    .child(folder_info)
-                    .child(actions),
-            )
-            .child(
-                div()
+                    .relative()
                     .flex()
                     .justify_between()
                     .items_center()
@@ -829,13 +997,15 @@ impl Render for Settings {
                     .child(
                         div()
                             .id(trash.id)
+                            .relative()
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(colors.card)
                             .when(trash.enabled, |e| {
                                 e.track_focus(&self.trash)
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(colors.card)
-                                    .focus(move |e| e.border_color(colors.ink))
                                     .hover(move |e| e.bg(colors.hover))
+                                    .active(move |e| colors.pressed_style(e))
+                                    .when(self.trash.is_focused(window), |e| e.child(focus_outline(focus_color)))
                                     .on_click(cx.listener(|v, event, w, cx| {
                                         if matches!(event, gpui::ClickEvent::Mouse(_)) {
                                             v.invoke(FolderCommand::RequestClear, w, cx)
@@ -857,16 +1027,40 @@ impl Render for Settings {
                             ))
                             .child(automation_geometry(
                                 self.trash_bounds.clone(),
-                                px(0.),
+                                px(1.),
                                 self.automation_client_size,
                             ))
-                            .tooltip(move |_, cx: &mut App| {
-                                cx.new(|_| TrashTooltip(trash.name, colors)).into()
-                            }),
-                    ),
+                            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                                view.trash_hovered = *hovered && view.confirmation.is_none();
+                                cx.notify();
+                            })),
+                    )
+                    .when(self.trash_hovered && self.confirmation.is_none(), |footer| {
+                        let (width, height) = super::toolbar::Hint(trash.name).size(window);
+                        let (right, top) = trash_hint_offsets(height as f32);
+                        footer.child(div().absolute().right(px(right)).top(px(top))
+                            .w(px(width as f32)).h(px(height as f32))
+                            .border_1().border_color(colors.stroke).bg(colors.card).text_color(colors.ink)
+                            .rounded(px(5.)).px(px(10.)).py(px(6.)).font_family("Segoe UI")
+                            .text_size(px(12.)).line_height(px(16.)).whitespace_nowrap().child(trash.name))
+                    }),
             );
 
         let (cols, tile_width) = tile_layout(window.viewport_size().width.into());
+        // Apply once after a focus request or reflow, not on manual scrolling.
+        // At minimum height the checkbox and Retry may be a viewport apart.
+        if self.capture_viewport.replace(window.viewport_size()) != Some(window.viewport_size())
+            && self.confirmation.is_none()
+            && let Some(retry) = self.capture.as_ref().and_then(|c| c.active_focus(window))
+        {
+            if retry {
+                self.scroll.scroll_to_bottom();
+            } else {
+                // Empty and unavailable galleries have one notice instead of rows.
+                let rows = self.folder.tiles().len().div_ceil(cols).max(1);
+                self.scroll.scroll_to_top_of_item(self.row_offset() + rows);
+            }
+        }
         let capture_card = self.capture.as_ref().filter(|_| self.confirmation.is_none())
             .map(|card| card.render(self.language, colors, self.automation_client_size, cx, window));
         let rows = self
@@ -875,22 +1069,38 @@ impl Render for Settings {
             .chunks(cols)
             .enumerate()
             .map(|(row, tiles)| {
-                div()
+                let line = div();
+                #[cfg(test)]
+                let line = line.on_children_prepainted(move |cells, _, _| {
+                    if row == 0 { gallery_resize_test::FIRST_ROW.replace(cells.to_vec()); }
+                });
+                line
                     .flex()
                     .flex_none()
                     .gap(px(8.))
                     .children(tiles.iter().enumerate().map(|(col, t)| {
                         let index = row * cols + col;
                         let path = t.path.clone();
+                        let pixels = preview_pixels(window.viewport_size().width.into(), window.scale_factor());
+                        let packed = self.gallery.as_ref().and_then(|g| g.packed(&path, pixels));
+                        let source = match &self.gallery {
+                            Some(gallery) => gallery.get(&path, pixels),
+                            None => Some(gpui::ImageSource::Image(t.image.clone())),
+                        };
                         let tile = div();
                         #[cfg(test)]
-                        let tile = tile.on_children_prepainted(|children, w, _| {
+                        let tile = tile.on_children_prepainted(move |children, w, _| {
+                            if index == 0 {
+                                gallery_resize_test::FIRST_TILE.with_borrow_mut(|tile| *tile = children.to_vec());
+                            }
                             if let Some(image) = children.first() {
                                 gallery_resize_test::TEST_TILE.set(Some(([image.size.width, image.size.height].map(|v| (f32::from(v)*w.scale_factor()).ceil() as u32), f32::from(w.viewport_size().width))));
                             }
                         });
                         tile.id(("draft", index))
+                            .group(TILE_GROUP)
                             .track_focus(&self.tiles[index])
+                            .relative()
                             .flex_none()
                             .flex()
                             .flex_col()
@@ -900,23 +1110,34 @@ impl Render for Settings {
                             .rounded(px(6.))
                             .border_color(colors.stroke)
                             .bg(colors.card)
-                            .hover(move |e| e.bg(colors.hover))
-                            .focus(move |e| e.border_2().border_color(colors.ink))
+                            .when(!self.busy, |e| e.hover(move |e| e.bg(colors.hover))
+                                .active(move |e| colors.pressed_style(e)))
                             .child(
-                                gpui::img(t.image.clone())
-                                    .object_fit(gpui::ObjectFit::Contain)
+                                div().relative()
+                                    .when_some(source, |e, source| e.child(gpui::img(source)
+                                        .object_fit(gpui::ObjectFit::Contain)
+                                        .size_full()))
+                                    .when_some(packed, |e, view| e.child(view))
+                                    .child(preview_frame(colors, self.busy))
                                     .w_full()
                                     .h(px((tile_width - 10.).max(1.) * 9. / 16.))
                                     .bg(rgb(0x101726)),
                             )
                             .child(
-                                div().text_size(px(11.)).child(
+                                div().pt(px(4.)).px(px(2.)).pb(px(1.)).text_size(px(11.)).child(
                                     path.file_name()
                                         .unwrap_or_default()
                                         .to_string_lossy()
                                         .into_owned(),
                                 ),
                             )
+                            .when(self.tiles[index].is_focused(window), |tile| {
+                                // From the padding edge: 1 DIP border, 1 DIP gap, 2 DIP outline.
+                                let inset = px(-4.);
+                                tile.child(div().absolute()
+                                    .top(inset).right(inset).bottom(inset).left(inset)
+                                    .rounded(px(9.)).border_2().border_color(focus_color))
+                            })
                             .on_click(cx.listener(move |v, event, w, cx| {
                                 if matches!(event, gpui::ClickEvent::Mouse(_))
                                     && v.confirmation.is_none()
@@ -955,15 +1176,21 @@ impl Render for Settings {
                     }
                     view.publish_automation(window);
                     if view.capture.as_ref().and_then(|c| c.active_focus(window)).is_some() {
-                        view.scroll.scroll_to_bottom();
-                        cx.notify();
+                        view.capture_viewport = None;
+                    } else if let Some(i) = view.tiles.iter().position(|h| h.is_focused(window)) {
+                        let (cols, _) = tile_layout(window.viewport_size().width.into());
+                        view.scroll.scroll_to_item(view.row_offset() + i / cols);
+                    } else {
+                        view.scroll.scroll_to_item(1);
+                    }
+                    cx.notify();
+                } else if matches!(key.key.as_str(), "enter" | "space") {
+                    if let Some(index) = view.caption_focus.iter().position(|target| target.is_focused(window)) {
+                        if !event.is_held { (view.caption_action)(window, CaptionAction::ORDER[index]); }
                         window.prevent_default();
                         cx.stop_propagation();
                         return;
                     }
-                    if let Some(i) = view.tiles.iter().position(|h| h.is_focused(window)) {view.scroll.scroll_to_item(view.row_offset() + i / columns(f32::from(window.viewport_size().width)-34.));} else { view.scroll.scroll_to_item(1); }
-                    cx.notify();
-                } else if matches!(key.key.as_str(), "enter" | "space") {
                     if let Some(retry) = view.capture.as_ref().and_then(|c| c.active_focus(window)) {
                         if !event.is_held { view.capture_request(retry, window, cx); }
                         window.prevent_default();
@@ -993,7 +1220,7 @@ impl Render for Settings {
                     .h(px(38.))
                     .flex_none()
                     .items_center()
-                    .px(px(14.))
+                    .pl(px(14.))
                     .border_b_1()
                     .border_color(colors.stroke)
                     .text_size(px(13.))
@@ -1006,34 +1233,64 @@ impl Render for Settings {
                             .window_control_area(WindowControlArea::Drag)
                             .child(text("Настройки", "Settings")),
                     )
+                    // GPUI 0.2.2 includes the edge of a zero-size focus hitbox.
+                    // Place the tab stops above the client mask so that even
+                    // their origin cannot consume a native caption MouseDown.
+                    .when(self.confirmation.is_none(), |e| {
+                        e.children(self.caption_focus.iter().enumerate().map(|(index, focus)| {
+                            div().id(("caption-tab", index)).absolute().top(px(-1.)).size(px(0.)).track_focus(focus)
+                        }))
+                    })
                     .children(
-                        [
-                            ("min", "−", WindowControlArea::Min),
-                            ("max", "□", WindowControlArea::Max),
-                            ("close", "×", WindowControlArea::Close),
-                        ]
+                        caption_controls(window.is_maximized())
                         .into_iter()
-                        .map(|(id, glyph, area)| {
+                        .enumerate()
+                        .map(|(index, (id, glyph, area))| {
+                            let close = glyph == CaptionGlyph::Close;
+                            let focused = self.confirmation.is_none() && self.caption_focus[index].is_focused(window);
                             div()
                                 .id(id)
                                 .flex()
+                                .flex_none()
                                 .items_center()
                                 .justify_center()
-                                .size(px(30.))
+                                .w(px(46.))
+                                .h(px(32.))
+                                .border_2()
+                                .border_color(gpui::transparent_black())
                                 .window_control_area(area)
                                 .hover(move |e| {
                                     if colors.contrast {
-                                        e.underline()
+                                        e.border_color(colors.ink)
+                                    } else if close {
+                                        e.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff))
                                     } else {
                                         e.bg(colors.hover)
                                     }
                                 })
-                                .child(glyph)
+                                .active(move |e| {
+                                    if colors.contrast {
+                                        e.border_color(colors.ink).border_dashed()
+                                    } else if close {
+                                        e.bg(rgb(0xa12016)).text_color(rgb(0xffffff))
+                                    } else {
+                                        e.bg(colors.pressed)
+                                    }
+                                })
+                                .when(focused, |e| e.border_color(focus_color))
+                                .child(caption_glyph(glyph))
                         }),
                     ),
             )
             .child(
                 div()
+                    .when_some(self.gallery.as_ref(), |content, preview| {
+                        content.on_children_prepainted(gallery::watch_visible_rows(
+                            cx.weak_entity(), self.scroll.clone(), self.row_offset(), cols,
+                            if self.confirmation.is_none() { self.folder.tiles().len() } else { 0 },
+                            preview.retire_epoch(),
+                        ))
+                    })
                     .id("settings-content")
                     .flex_1()
                     .min_h_0()
@@ -1043,32 +1300,18 @@ impl Render for Settings {
                     .flex_col()
                     .gap(px(8.))
                     .px(px(17.))
-                    .py(px(15.))
+                    .pt(px(15.))
+                    .pb(px(16.))
                     .when(self.confirmation.is_none(), |content| {
                     let content = content.child(section(text("Черновики", "Drafts")))
                     .child(card)
-                    .when_some(self.error, |e, kind| {
-                        e.child(notice(
-                            match self.operation { Operation::Open => text("Не удалось открыть черновик", "Couldn’t open the draft"), Operation::Clear => text("Не удалось удалить черновики", "Couldn’t delete the drafts"), _ => text("Не удалось сохранить настройки", "Couldn’t save settings") },
-                            if matches!(self.operation,Operation::Open) { text("Проверьте доступ к файлу и приложение для изображений.", "Check file access and the default image app.") } else if matches!(self.operation,Operation::Clear) {text("Проверьте список и доступ к файлам, затем повторите.","Check the list and file permissions, then try again.")} else if kind == io::ErrorKind::InvalidInput {
-                                text("Выберите папку вне служебного каталога Highlight. Предыдущий выбор не изменён.", "Choose a folder outside Highlight’s state directory. Your previous selection hasn’t changed.")
-                            } else if kind == io::ErrorKind::PermissionDenied {
-                                text(
-                                    "Проверьте доступ к папке настроек и повторите.",
-                                    "Check permissions for the settings folder and try again.",
-                                )
-                            } else {
-                                text(
-                                    "Проверьте папку настроек и повторите.",
-                                    "Check the settings folder and try again.",
-                                )
-                            },
-                            colors,
-                        ))
+                    .when_some(self.error, |e, failure| {
+                        let (title, detail) = self.operation.error_copy(failure, language);
+                        e.child(notice(title, detail, colors))
                     })
                     .child(
                         div()
-                            .mt(px(6.))
+                            .mt(px(4.))
                             .child(section(text("Предпросмотр", "Preview"))),
                     )
                     .when(count == Some(0), |e| {
@@ -1130,24 +1373,137 @@ impl Render for Settings {
     }
 }
 
-struct TrashTooltip(&'static str, Colors);
-
-impl Render for TrashTooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .p(px(6.))
-            .rounded(px(4.))
-            .border_1()
-            .border_color(self.1.stroke)
-            .bg(self.1.card)
-            .text_color(self.1.ink)
-            .child(self.0)
-    }
+fn trash_hint_offsets(height: f32) -> (f32, f32) {
+    // Same containing block as the button: 40 DIP minus the top rule.
+    (10. + 36. + 6., (40. - 1. - height) / 2.)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trash_hint_sits_left_of_the_button_and_centers_in_the_footer() {
+        let height = 16. + 2. * (6. + 1.);
+        let (right, top) = trash_hint_offsets(height);
+        assert_eq!(right - 46., 6.);
+        assert_eq!(top + height / 2., 19.5);
+        assert!(top > 0. && top + height < 39.);
+    }
+
+    #[test]
+    fn preview_frame_rounds_only_the_viewport_inside_the_tile_padding() {
+        for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+            let colors = Colors::standard(appearance);
+            for busy in [false, true] {
+                let mut frame = preview_frame(colors, busy);
+                let style = frame.style();
+                let edges = &style.border_widths;
+                let inset = &style.inset;
+                let corners = &style.corner_radii;
+                assert_eq!([edges.left, edges.top, edges.right, edges.bottom], [Some(px(2.).into()); 4]);
+                assert_eq!([inset.left, inset.top, inset.right, inset.bottom], [Some(px(-2.).into()); 4]);
+                assert_eq!([corners.top_left, corners.top_right, corners.bottom_right, corners.bottom_left],
+                    [Some(px(5.).into()); 4]);
+                assert_eq!(style.border_color, Some(colors.card));
+            }
+        }
+        let width = tile_layout(516.).1 - 10.;
+        let height = width * 9. / 16.;
+        // G3: the edge of the 80x108 portrait lies outside the corner arcs.
+        assert!((width - height * 80. / 108.) / 2. > 3.);
+        assert!((height - width * 55. / 192.) / 2. > 3.);
+    }
+
+    #[test]
+    fn gallery_feedback_and_content_breakpoints_match_r3() {
+        for (appearance, pressed, hover) in [
+            (WindowAppearance::Light, 0xe0e0e0, 0xededed),
+            (WindowAppearance::Dark, 0x454545, 0x3b3b3b),
+        ] {
+            let colors = Colors::standard(appearance);
+            let style = colors.pressed_style(gpui::StyleRefinement::default());
+            assert_eq!(style.background, gpui::StyleRefinement::default().bg(rgb(pressed)).background);
+            assert_eq!(colors.hover, Hsla::from(rgb(hover)));
+            let mut ring = focus_outline(colors.ink);
+            let edges = &ring.style().border_widths;
+            assert_eq!([edges.left, edges.top, edges.right, edges.bottom], [Some(px(2.).into()); 4]);
+        }
+        assert_eq!([235., 236., 370., 371.].map(columns), [1, 2, 2, 3]);
+        assert_eq!(tile_layout(MIN_SETTINGS_WIDTH).0, 1);
+    }
+
+    #[test]
+    fn caption_uses_restore_outline_without_changing_native_control_areas() {
+        let normal = caption_controls(false);
+        let maximized = caption_controls(true);
+        for (controls, glyphs) in [
+            (normal, [CaptionGlyph::Minimize, CaptionGlyph::Maximize, CaptionGlyph::Close]),
+            (maximized, [CaptionGlyph::Minimize, CaptionGlyph::Restore, CaptionGlyph::Close]),
+        ] {
+            assert!(matches!(controls[0], ("min", _, WindowControlArea::Min)));
+            assert!(matches!(controls[1], ("max", _, WindowControlArea::Max)));
+            assert!(matches!(controls[2], ("close", _, WindowControlArea::Close)));
+            assert_eq!(controls.map(|(_, glyph, _)| glyph), glyphs);
+            for glyph in glyphs {
+                for (points, _) in glyph.outlines() {
+                    assert!(points.iter().all(|&(x, y)| (0.75..=15.25).contains(&x) && (0.75..=15.25).contains(&y)));
+                }
+            }
+        }
+        assert_eq!(CaptionGlyph::Maximize.outlines().len(), 1);
+        assert_eq!(CaptionGlyph::Restore.outlines().len(), 2);
+        assert!(!CaptionGlyph::Restore.outlines()[0].1);
+        assert!(CaptionGlyph::Restore.outlines()[1].1);
+    }
+
+    #[test]
+    fn settings_storage_error_never_suggests_changing_the_draft_folder() {
+        for language in [Language(true), Language(false)] {
+            let detail = |kind| Operation::Folder.error_copy(CommandFailure::Io(kind), language).1;
+            let storage = detail(io::ErrorKind::InvalidData);
+            assert_eq!(storage, detail(io::ErrorKind::NotADirectory));
+            assert!(storage.contains(language.text("draft-folder.bin — обычный файл", "draft-folder.bin is a regular file")));
+            let selection = detail(io::ErrorKind::InvalidInput);
+            assert!(selection.contains(language.text("Выберите локальную папку", "Choose a local folder")));
+            assert!(!selection.contains("draft-folder.bin"));
+            assert!(!storage.contains(language.text("Выберите", "Choose")));
+        }
+    }
+
+    #[test]
+    fn command_errors_keep_exact_titles_and_distinct_causes_in_both_languages() {
+        use CommandFailure::*;
+        use io::ErrorKind::{InvalidData, PermissionDenied, StorageFull};
+        for (operation, ru, en) in [
+            (Operation::Folder, "Не удалось сохранить настройки", "Couldn’t save settings"),
+            (Operation::Open, "Не удалось открыть черновик", "Couldn’t open the draft"),
+            (Operation::Clear, "Не удалось удалить черновики", "Couldn’t delete drafts"),
+        ] {
+            for (language, title) in [(Language(true), ru), (Language(false), en)] {
+                let (actual, detail) = operation.error_copy(Io(PermissionDenied), language);
+                assert_eq!(actual, title);
+                assert_eq!(detail, language.text("Доступ запрещён. Проверьте разрешения и повторите.", "Access was denied. Check permissions and try again."));
+            }
+        }
+        for (operation, failure, ru, en) in [
+            (Operation::Clear, Changed, "Список черновиков изменился.", "The draft list changed."),
+            (Operation::Clear, Partial(PermissionDenied), "Очистка выполнена частично: доступ запрещён.", "Cleanup was incomplete: access was denied."),
+            (Operation::Clear, Partial(io::ErrorKind::ResourceBusy), "Очистка выполнена частично: файл занят.", "Cleanup was incomplete: a file is in use."),
+            (Operation::Clear, Partial(io::ErrorKind::NotFound), "Очистка выполнена частично: файл не найден.", "Cleanup was incomplete: a file wasn’t found."),
+            (Operation::Clear, Partial(StorageFull), "Очистка выполнена частично: на диске нет места.", "Cleanup was incomplete: the drive is full."),
+            (Operation::Clear, Partial(io::ErrorKind::Other), "Не все файлы удалось удалить.", "Some files couldn’t be deleted."),
+            (Operation::Open, Io(InvalidData), "Не удалось подтвердить подлинность черновика.", "The draft couldn’t be verified."),
+            (Operation::Open, Viewer, "Windows не удалось открыть файл.", "Windows couldn’t open the file."),
+            (Operation::Folder, Io(StorageFull), "На диске нет свободного места.", "The drive is full."),
+        ] {
+            for (language, cause) in [(Language(true), ru), (Language(false), en)] {
+                let detail = operation.error_copy(failure, language).1;
+                let action = detail.strip_prefix(cause).expect("wrong cause or language");
+                assert!(!action.trim().is_empty());
+            }
+        }
+    }
 
     #[test]
     fn confirmation_render_rows_keep_path_first_and_full_count_label_in_both_languages() {
@@ -1164,9 +1520,31 @@ mod tests {
     }
 
     #[test]
+    fn trash_hint_does_not_return_after_either_confirmation_answer() {
+        let path = PathBuf::from("selected");
+        let draft = path.join("only.png");
+        let folder = DraftFolder::Available(path.clone(), vec![DraftTile {
+            path: draft.clone(),
+            image: std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Png, vec![])),
+        }]);
+        for delete in [false, true] {
+            let mut hovered = true;
+            let mut pending = begin_confirmation(&folder, &mut hovered);
+            assert!(pending.is_some() && !hovered);
+            let command = resolve_confirmation(&mut pending, delete);
+            assert!(pending.is_none() && !hovered);
+            if delete {
+                assert!(matches!(command, Some(SettingsCommand::Clear(p, files)) if p == path && files == [draft.clone()]));
+            } else {
+                assert!(command.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn cancel_consumes_without_dispatch_and_delete_requires_a_fresh_snapshot() {
         let folder = PathBuf::from("selected");
-        let paths = vec![folder.join("2.bmp"), folder.join("1.bmp")];
+        let paths = vec![folder.join("2.png"), folder.join("1.bmp")];
         let snapshot = Some((folder.clone(), paths.clone()));
         let mut pending = snapshot.clone();
         assert!(resolve_confirmation(&mut pending, false).is_none());
@@ -1181,20 +1559,21 @@ mod tests {
     fn count_distinguishes_empty_nonempty_disabled_and_unavailable() {
         let p = PathBuf::from(r"C:\Drafts");
         assert_eq!(DraftFolder::Available(p.clone(), vec![]).count(), Some(0));
-        let tiles = ["first.bmp", "other.bmp"].map(|name| DraftTile {
+        let tiles = ["first.bmp", "other.png"].map(|name| DraftTile {
             path: p.join(name),
             image: std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Bmp, vec![])),
         });
         let folder = DraftFolder::Available(p.clone(), tiles.into());
         assert_eq!(folder.count(), Some(2));
-        let second = p.join("other.bmp");
+        let second = p.join("other.png");
+        assert!(matches!(folder.open_tile(0, None), Some(SettingsCommand::Open(path)) if path == p.join("first.bmp")));
         for expected in [Some(second.as_path()), None] {
             assert!(matches!(folder.open_tile(1, expected), Some(SettingsCommand::Open(selected)) if selected == second && selected.is_absolute()));
         }
         assert!(folder.open_tile(1, Some(&p.join("first.bmp"))).is_none());
         assert_eq!(
             folder.snapshot(),
-            Some((p.clone(), vec![p.join("first.bmp"), p.join("other.bmp")]))
+            Some((p.clone(), vec![p.join("first.bmp"), p.join("other.png")]))
         );
         assert!(
             DraftFolder::Available(p.clone(), vec![])

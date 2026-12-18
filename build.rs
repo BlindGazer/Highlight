@@ -1,4 +1,11 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rerun-if-changed=packaging/highlight.rc");
+        println!("cargo:rerun-if-changed=packaging/assets/Highlight.ico");
+        embed_resource::compile_for_everything("packaging/highlight.rc", embed_resource::NONE)
+            .manifest_required()
+            .expect("cannot embed the Highlight application icon");
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {

@@ -16,6 +16,8 @@ mod paint;
 pub(crate) use paint::render_comparison_layer;
 mod panel;
 mod panel_theme;
+mod png_frame;
+mod screenshot;
 mod settings_window;
 #[cfg(test)]
 mod settings_pixels_test;
@@ -26,6 +28,7 @@ mod uia_fragment;
 mod uia_properties;
 mod uia_provider;
 mod uia_tree;
+mod uninstall;
 mod window_cloak;
 
 use crate::core::{Button, Drawing, InkSelection, Outline, Point, Style, Tool};
@@ -38,7 +41,6 @@ use windows_sys::{
         UI::{
             HiDpi::*,
             Input::KeyboardAndMouse::*,
-            Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW},
             WindowsAndMessaging::*,
         },
     },
@@ -54,7 +56,6 @@ const OPEN_LABEL: &str = "Ctrl+Win+Z";
 const CLOSE: u32 = WM_APP + 1;
 const REFRESH_SETTINGS: u32 = WM_APP + 5;
 const RESTORE_TRAY: u32 = WM_APP + 4;
-const CAPTURE_NOTICE_DONE: u32 = WM_APP + 62;
 const TIP_WIDTH: i32 = 300;
 const TIP_HEIGHT: i32 = 32;
 const FIRST_MARKS_RETRY_TIMER: usize = 2;
@@ -75,8 +76,8 @@ struct State {
     saved_dim: u8,
     veil_muted: bool,
     active: bool,
-    camera_notice: bool,
-    close_after_camera_notice: bool,
+    screenshot_busy: bool,
+    close_after_screenshot_busy: bool,
     retry_timer: Option<usize>,
     next_retry_timer: usize,
     color_dialog: HWND,
@@ -99,7 +100,7 @@ thread_local! {
         capture_privacy: capture_privacy::CapturePrivacy::default(),
         ink_selection: InkSelection::Automatic, light_apps: true,
         applied_dim: settings::DEFAULT, saved_dim: settings::DEFAULT, veil_muted:false, active: false,
-        camera_notice: false, close_after_camera_notice: false,
+        screenshot_busy: false, close_after_screenshot_busy: false,
         retry_timer: None, next_retry_timer: FIRST_MARKS_RETRY_TIMER,
         color_dialog: null_mut(), close_after_color_dialog: false,modal_escape:false,
         host: null_mut(), preferences: null_mut(), taskbar_created: 0,
@@ -287,9 +288,13 @@ unsafe extern "system" fn filter_keys(code: i32, remove: WPARAM, data: LPARAM) -
             let event = *(data as *const MSG);
             if !event.hwnd.is_null() && matches!(event.message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
                 let (input, marks) = STATE.with_borrow(|s| (s.input, s.marks));
-                if event.hwnd == input && !canvas_window::owns(event.hwnd)
-                    && canvas_history_key(&event, input, marks)
-                {
+                // GPUI keystroke interceptors omit the native repeat bit. Only
+                // discard repeats or stale deliveries, never perform undo here.
+                let skip = event.message == WM_KEYDOWN && matches!(event.wParam, 0x5A | 0x59)
+                    && ink_windows::history_control(event.hwnd) && control_only()
+                    && !fresh_history_press(&event, GetForegroundWindow(), GetFocus());
+                if skip || (event.hwnd == input && !canvas_window::owns(event.hwnd)
+                    && canvas_history_key(&event, input, marks)) {
                     (*(data as *mut MSG)).message = WM_NULL;
                 }
             }
@@ -503,7 +508,7 @@ fn save_before_escape(input: HWND) -> bool {
 }
 fn exit_markup_after_save(input: HWND, session: isize, save: impl FnOnce(HWND) -> bool) {
     let current = || session == ink_windows::session()
-        && STATE.with_borrow(|s| s.active && s.input == input);
+        && STATE.with_borrow(|s| s.active && s.input == input && !s.screenshot_busy);
     if current() && save(input) && current() {
         // SAFETY: The same active session still owns this HWND on the GUI thread.
         unsafe { request_overlay_close(input) };
@@ -560,7 +565,7 @@ fn toolbar_action(action: crate::ui::toolbar::Action) {
                 _ => (),
             }
         }),
-        Action::Activate(B::Camera) => { let panel = STATE.with_borrow(|s| s.panel); unsafe { launch_capture(panel) }; }
+        Action::Activate(B::Camera) => save_screenshot(|| Ok(true)),
         Action::ToggleDim => {
             let (veil, muted, dim) = STATE.with_borrow(|s| (s.veil,s.veil_muted,s.applied_dim));
             if unsafe { SetLayeredWindowAttributes(veil, 0, if muted { settings::opacity(dim) } else { 0 }, LWA_ALPHA) } != 0 { STATE.with_borrow_mut(|s| s.veil_muted = !muted); }
@@ -1142,6 +1147,47 @@ fn show_focus_hint() {
     }).detach();
 }
 
+fn retire_markup_state(state: &mut State, owns_input: bool) -> Option<usize> {
+    state.active = false;
+    state.picking = false;
+    state.modal_escape = false;
+    state.screenshot_busy = false;
+    state.close_after_screenshot_busy = false;
+    state.close_after_color_dialog = false;
+    state.drawing = Drawing::default();
+    state.pending_frame = None;
+    if owns_input { state.input = null_mut(); }
+    state.retry_timer.take()
+}
+
+#[test]
+fn retiring_markup_discards_live_completed_and_redoable_marks_and_cached_frame() {
+    STATE.with_borrow_mut(|s| {
+        let a = Point { x: 8, y: 12 };
+        let b = Point { x: 31, y: 50 };
+        s.active = true;
+        for tool in [Tool::Freehand, Tool::Outline(Outline::Rectangle)] {
+            assert!(s.drawing.begin(Button::Primary, tool, s.style, a));
+            assert_eq!(s.drawing.release(Button::Primary, b), Some(true));
+        }
+        assert!(s.drawing.undo());
+        assert!(s.drawing.begin(Button::Primary, Tool::Freehand, s.style, b));
+        s.pending_frame = Some(png_frame::sample());
+        s.retry_timer = Some(44);
+        s.close_after_screenshot_busy = true;
+        assert_eq!(retire_markup_state(s, true), Some(44));
+        assert!(!s.active && !s.close_after_screenshot_busy && s.pending_frame.is_none() && s.retry_timer.is_none());
+        s.active = true;
+        assert!(!s.drawing.has_gesture() && s.drawing.marks().next().is_none());
+        assert!(!s.drawing.undo() && !s.drawing.redo_completed());
+        assert!(s.drawing.begin(Button::Primary, Tool::Freehand, s.style, b));
+        assert_eq!(s.drawing.release(Button::Primary, a), Some(true));
+        assert_eq!(s.drawing.marks().count(), 1);
+        assert!(s.drawing.undo() && s.drawing.marks().next().is_none());
+        assert_eq!(retire_markup_state(s, true), None);
+    });
+}
+
 unsafe fn hide_overlay(input: HWND, marks: HWND, panel: HWND, tip: HWND) {
     if MARKUP_RETIRING.replace(true) { return; }
     struct Retiring;
@@ -1149,20 +1195,7 @@ unsafe fn hide_overlay(input: HWND, marks: HWND, panel: HWND, tip: HWND) {
         fn drop(&mut self) { MARKUP_RETIRING.set(false); }
     }
     let _retiring = Retiring;
-    let retry = STATE.with_borrow_mut(|state| {
-        state.active = false;
-        state.picking = false;
-        state.modal_escape = false;
-        state.camera_notice = false;
-        state.close_after_camera_notice = false;
-        state.close_after_color_dialog = false;
-        state.drawing = Drawing::default();
-        state.pending_frame = None;
-        if canvas_window::owns(input) {
-            state.input = null_mut();
-        }
-        state.retry_timer.take()
-    });
+    let retry = STATE.with_borrow_mut(|state| retire_markup_state(state, canvas_window::owns(input)));
     ink_windows::end_session(panel);
     remove_markup_notices();
     capture_privacy::refresh_tray_for_markup_mode();
@@ -1189,11 +1222,11 @@ unsafe fn hide_overlay(input: HWND, marks: HWND, panel: HWND, tip: HWND) {
     }
 }
 
-// Close after the camera warning is acknowledged; dismiss the picker before hiding its owner.
+// Defer a separate close request while the screenshot dialog owns input.
 unsafe fn request_overlay_close(input: HWND) -> bool {
     let dialog = STATE.with_borrow_mut(|state| {
-        if state.camera_notice {
-            state.close_after_camera_notice = true;
+        if state.screenshot_busy {
+            state.close_after_screenshot_busy = true;
             None
         } else {
             Some(state.color_dialog)
@@ -1286,18 +1319,37 @@ fn canvas_history_command(
     }
 }
 
+fn fresh_history_press(msg: &MSG, foreground: HWND, focus: HWND) -> bool {
+    msg.lParam & (1 << 30) == 0 && msg.hwnd == foreground && msg.hwnd == focus
+}
+
+#[test]
+fn toolbar_history_requires_a_fresh_press_in_the_focused_window() {
+    let toolbar = 1usize as HWND;
+    let other = 2usize as HWND;
+    let mut msg = MSG { hwnd: toolbar, lParam: 1, ..Default::default() };
+    assert!(fresh_history_press(&msg, toolbar, toolbar));
+    assert!(!fresh_history_press(&msg, other, toolbar));
+    assert!(!fresh_history_press(&msg, toolbar, other));
+    msg.lParam |= 1 << 30;
+    assert!(!fresh_history_press(&msg, toolbar, toolbar));
+}
+
+fn control_only() -> bool {
+    // SAFETY: GetKeyState reads the current GUI thread's message queue.
+    let down = |key| unsafe { GetKeyState(i32::from(key)) < 0 };
+    down(VK_CONTROL) && ![VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(down)
+}
+
 unsafe fn canvas_history_key(msg: &MSG, input: HWND, marks: HWND) -> bool {
     if msg.hwnd != input || msg.message != WM_KEYDOWN {
         return false;
     }
     // SAFETY: These windows are owned by this GUI thread. Read modifiers from its message queue.
     unsafe {
-        let down = |key| GetKeyState(i32::from(key)) < 0;
-        let ctrl_only =
-            down(VK_CONTROL) && ![VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(down);
         let (active, gesture) = STATE.with_borrow(|s| {
             (
-                s.active && !s.camera_notice && s.color_dialog.is_null(),
+                s.active && !s.screenshot_busy && s.color_dialog.is_null(),
                 s.drawing.has_gesture(),
             )
         });
@@ -1305,7 +1357,7 @@ unsafe fn canvas_history_key(msg: &MSG, input: HWND, marks: HWND) -> bool {
             msg,
             input,
             GetFocus(),
-            ctrl_only,
+            control_only(),
             active && GetForegroundWindow() == input,
             gesture,
         ) else {
@@ -1396,7 +1448,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         tip,
         host,
         active,
-        camera_notice,
+        screenshot_busy,
         taskbar_created,
     ) = STATE.with_borrow(|s| {
         (
@@ -1406,7 +1458,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             s.tip,
             s.host,
             s.active,
-            s.camera_notice,
+            s.screenshot_busy,
             s.taskbar_created,
         )
     });
@@ -1427,7 +1479,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 0
             }
             tray::CALLBACK
-                if hwnd == host && !camera_notice
+                if hwnd == host && !screenshot_busy
                     && !settings_window::picker_open()
                     && STATE.with_borrow(|s| s.color_dialog.is_null()) =>
             {
@@ -1505,9 +1557,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 }
                 0
             }
-            CAPTURE_NOTICE_DONE if hwnd == host => {
-                finish_capture_notice(l, w != 0);
-                0
+            uninstall::REQUEST if hwnd == host && !host.is_null() => {
+                uninstall::request(w, l, || {
+                    if active {
+                        hide_overlay(input, marks, panel, tip);
+                    }
+                    // A queued hotkey must not open another canvas before WM_QUIT.
+                    MARKUP_RETIRING.set(true);
+                    PostQuitMessage(0);
+                })
             }
             WM_CLOSE if hwnd == host => {
                 if active {
@@ -1563,7 +1621,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 if settings_window::picker_open() {
                     return 0;
                 }
-                if camera_notice || STATE.with_borrow(|s| !s.color_dialog.is_null()) {
+                if screenshot_busy || STATE.with_borrow(|s| !s.color_dialog.is_null()) {
                     if active { request_overlay_close(input); }
                 } else if let Some(windows) = RUNTIME.with_borrow(|r| r.as_ref().map(|r| r.windows.clone())) {
                     windows.toggle();
@@ -1571,7 +1629,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 0
             }
             WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
-                if active && !camera_notice && hwnd == input && w == VK_SHIFT as usize =>
+                if active && !screenshot_busy && hwnd == input && w == VK_SHIFT as usize =>
             {
                 // A key-up can release only one of the two Shift keys. Read
                 // this thread's queued key state, not asynchronous device state.
@@ -1656,7 +1714,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 }
                 0
             }
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN if active && !camera_notice && hwnd == input => {
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN if active && !screenshot_busy && hwnd == input => {
                 if GetForegroundWindow() == hwnd && GetFocus() != hwnd {
                     SetFocus(hwnd);
                 }
@@ -1677,14 +1735,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 }
                 0
             }
-            WM_MOUSEMOVE if active && !camera_notice && hwnd == input => {
+            WM_MOUSEMOVE if active && !screenshot_busy && hwnd == input => {
                 let equal_sides = w & MOUSE_SHIFT != 0;
                 if STATE.with_borrow_mut(|s| s.drawing.drag_with_aspect(point(l), equal_sides)) {
                     InvalidateRect(marks, std::ptr::null(), 0);
                 }
                 0
             }
-            WM_LBUTTONUP | WM_RBUTTONUP if active && !camera_notice && hwnd == input => {
+            WM_LBUTTONUP | WM_RBUTTONUP if active && !screenshot_busy && hwnd == input => {
                 let button = if msg == WM_LBUTTONUP {
                     Button::Primary
                 } else {
@@ -1717,120 +1775,116 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     }
 }
 
-#[cfg(test)]
-thread_local! {static TEST_CAPTURE_URI:std::cell::RefCell<Option<Vec<String>>>=const {std::cell::RefCell::new(None)};}
-unsafe fn dispatch_capture(launch: &mut SHELLEXECUTEINFOW) -> bool {
-    #[cfg(test)]
-    if TEST_CAPTURE_URI.with_borrow_mut(|slot| {
-        if let Some(calls) = slot {
-            let mut n = 0;
-            while unsafe { *launch.lpFile.add(n) } != 0 {
-                n += 1
-            }
-            calls.push(String::from_utf16_lossy(unsafe {
-                std::slice::from_raw_parts(launch.lpFile, n)
-            }));
-            true
-        } else {
-            false
-        }
-    }) {
-        return true;
-    }
-    unsafe { ShellExecuteExW(launch) != 0 }
-}
-unsafe fn launch_capture(hwnd: HWND) {
-    let mut launch = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_FLAG_NO_UI,
-        hwnd,
-        lpVerb: w!("open"),
-        lpFile: w!("ms-screenclip://capture/image?rectangle&api-version=1.2&user-agent=Highlight"),
-        nShow: SW_SHOWNORMAL,
-        ..Default::default()
-    };
-    // SAFETY: The panel and pointers are valid; the URI has no callback or auto-save option.
-    if !unsafe { dispatch_capture(&mut launch) } {
-        let error = io::Error::last_os_error();
-        show_capture_notice(&error);
-    }
-}
-
-fn show_capture_notice(error: &io::Error) {
+fn save_screenshot(retire_source: impl FnOnce() -> io::Result<bool>) {
     use crate::ui::startup_notice::Notice;
-    eprintln!("{}: {error}", Notice::CaptureUnavailable.copy(settings_window::language()).0);
-    let Some(cx) = UI.with_borrow(Clone::clone) else { return };
+    use crate::ui::toolbar::Button::Camera;
+    use screenshot::Failure;
+
+    if settings_window::picker_open() { return; }
     let session = ink_windows::session();
-    let host = STATE.with_borrow_mut(|s| {
-        if !s.active || s.camera_notice { return None; }
-        s.camera_notice = true;
-        Some(s.host)
-    });
-    let Some(host) = host else { return };
-    ink_windows::hide_focus_hint();
-    cx.spawn(async move |cx| {
-        if session != ink_windows::session() { return; }
-        let result = (|| -> gpui::Result<()> {
-            let handle = cx.update(|app| open_startup_notice(app, Notice::CaptureUnavailable, false, true))??;
-            let shown = (|| -> gpui::Result<()> {
-                let hwnd = handle.update(cx, |view, window, cx| {
-                    view.on_capture_result(move |cancel| {
-                        // Run native cleanup after the GPUI callback has returned.
-                        unsafe { PostMessageW(host, CAPTURE_NOTICE_DONE, usize::from(cancel), session) };
-                    });
-                    window.on_window_should_close(cx, move |_, _| {
-                        unsafe { PostMessageW(host, CAPTURE_NOTICE_DONE, 1, session) };
-                        true
-                    });
-                    settings_window::hwnd(window)
-                })?.ok_or_else(|| io::Error::other("Missing capture notice HWND"))?;
-                show_markup_notice(hwnd)?;
-                track_markup_notice(cx, handle, hwnd);
-                Ok(())
-            })();
-            if shown.is_err() {
-                let _ = handle.update(cx, |_, window, _| window.remove_window());
+    let Some((input, veil, privacy)) = STATE.with_borrow_mut(|s| {
+        if !s.active || s.screenshot_busy || s.picking || !s.color_dialog.is_null() { return None; }
+        s.screenshot_busy = true;
+        Some((s.input, s.veil, s.capture_privacy.setting_state()))
+    }) else { return };
+
+    let current = || session == ink_windows::session() && STATE.with_borrow(|s| s.active && s.input == input);
+    let result = screenshot::save(
+        || {
+            let (include_controls, uncertain) = privacy;
+            if include_controls && uncertain {
+                return Err(io::Error::other("Не подтверждена видимость элементов в снимке"));
             }
-            shown
-        })();
-        if let Err(error) = result {
-            eprintln!("Capture notice: {error}");
-            finish_capture_notice(session, false);
+            draft_capture::screenshot(input, veil, include_controls)
+        },
+        retire_source,
+        || {
+            if !current() { return Ok(None); }
+            let owner = ink_windows::buttons_hwnd();
+            if owner.is_null() { return Err(io::Error::other("Панель разметки недоступна")); }
+            ink_windows::hide_focus_hint();
+            let initial = settings::load_screenshot_folder().unwrap_or_else(|error| {
+                eprintln!("Не удалось прочитать папку снимков: {error}");
+                None
+            });
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default().as_millis();
+            // SAFETY: Both windows belong to this GUI thread. The native dialog
+            // disables its toolbar owner; separately disable the drawing surface.
+            let was_enabled = unsafe { IsWindowEnabled(input) != 0 };
+            if was_enabled { unsafe { EnableWindow(input, 0) }; }
+            let chosen = folder_picker::pick_screenshot_path(owner, initial.as_deref(), &format!("Highlight-{stamp}.png"));
+            if current() && was_enabled { unsafe { EnableWindow(input, 1) }; }
+            if current() { chosen } else { Ok(None) }
+        },
+        screenshot::write_png,
+        settings::store_screenshot_folder,
+    );
+    if !finish_screenshot(session) { return; }
+
+    match result {
+        Ok(()) => ink_windows::restore_ink_focus(session, Camera, None),
+        Err(failure) => {
+            let (notice, error) = match failure {
+                Failure::Capture(error) => (Notice::ScreenshotCapture, error),
+                Failure::Dialog(error) => (Notice::ScreenshotDialog, error),
+                Failure::Save(error) => (Notice::ScreenshotSave, error),
+                Failure::Remember(error) => (Notice::ScreenshotFolder, error),
+            };
+            show_ink_notice(notice, &error, session, Camera);
         }
-    }).detach();
+    }
 }
 
-fn resolve_capture_notice(s: &mut State, cancel: bool) -> Option<(HWND, bool)> {
-    if !std::mem::take(&mut s.camera_notice) { return None; }
-    let close = std::mem::take(&mut s.close_after_camera_notice) || cancel;
+fn resolve_screenshot(s: &mut State) -> Option<(HWND, bool)> {
+    if !std::mem::take(&mut s.screenshot_busy) { return None; }
+    let close = std::mem::take(&mut s.close_after_screenshot_busy);
     s.active.then_some((s.input, close))
 }
 
 #[test]
-fn capture_notice_resolves_once_and_honors_a_pending_close() {
-    for (pending, cancel, expected) in [(false, false, false), (false, true, true), (true, false, true)] {
+fn screenshot_resolves_once_and_only_honors_a_separate_close() {
+    for pending in [false, true] {
         STATE.with_borrow_mut(|s| {
             s.active = true;
-            s.camera_notice = true;
-            s.close_after_camera_notice = pending;
-            assert_eq!(resolve_capture_notice(s, cancel), Some((s.input, expected)));
-            assert_eq!(resolve_capture_notice(s, cancel), None);
-            assert!(!s.close_after_camera_notice);
+            s.screenshot_busy = true;
+            s.close_after_screenshot_busy = pending;
+            assert_eq!(resolve_screenshot(s), Some((s.input, pending)));
+            assert_eq!(resolve_screenshot(s), None);
+            assert!(!s.close_after_screenshot_busy);
         });
     }
     STATE.with_borrow_mut(|s| s.active = false);
 }
 
-fn finish_capture_notice(session: isize, cancel: bool) {
-    if session != ink_windows::session() { return; }
-    let next = STATE.with_borrow_mut(|s| resolve_capture_notice(s, cancel));
-    if let Some((input, close)) = next {
-        if close {
+#[test]
+fn screenshot_busy_blocks_canvas_escape_and_ignores_a_stale_completion() {
+    let session = ink_windows::session();
+    let input = STATE.with_borrow_mut(|s| {
+        s.active = true;
+        s.screenshot_busy = true;
+        s.input
+    });
+    exit_markup_after_save(input, session, |_| panic!("modal Escape must not save a draft"));
+    assert!(!finish_screenshot(session.wrapping_sub(1)));
+    assert!(STATE.with_borrow(|s| s.active && s.screenshot_busy));
+    assert!(finish_screenshot(session));
+    assert!(STATE.with_borrow(|s| s.active && !s.screenshot_busy));
+    assert!(!finish_screenshot(session));
+    STATE.with_borrow_mut(|s| s.active = false);
+}
+
+fn finish_screenshot(session: isize) -> bool {
+    if session != ink_windows::session() { return false; }
+    let next = STATE.with_borrow_mut(resolve_screenshot);
+    match next {
+        Some((input, true)) => {
             // SAFETY: The current session still owns this canvas.
             unsafe { request_overlay_close(input); }
-        } else if !ink_windows::focus_toolbar(crate::ui::toolbar::Button::Camera) {
-            show_focus_hint();
+            false
         }
+        Some((_, false)) => true,
+        None => false,
     }
 }
 
@@ -2150,19 +2204,8 @@ mod recovery_tests {
         assert_eq!(files.len(), 1);
         let bytes = fs::read(&files[0]).unwrap();
         settings::TEST_DIR.take();
-        let offset = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
-        assert_eq!(i32::from_le_bytes(bytes[18..22].try_into().unwrap()), 2);
-        assert_eq!(
-            i32::from_le_bytes(bytes[22..26].try_into().unwrap()).abs(),
-            1
-        );
-        let stride = u16::from_le_bytes(bytes[28..30].try_into().unwrap()) as usize / 8;
-        for (i, p) in pixels.iter().enumerate() {
-            assert_eq!(
-                &bytes[offset + i * stride..offset + i * stride + 3],
-                &p.to_le_bytes()[..3]
-            );
-        }
+        assert_eq!(files[0].extension().unwrap(), "png");
+        png_frame::assert_frame(&bytes, 2, 1, &pixels);
         STATE.with_borrow_mut(|s| {
             s.draft_folder = None;
             s.drawing = Drawing::default();
@@ -2354,17 +2397,17 @@ mod recovery_tests {
 
             let (input, panel, tip) = (windows.input.0, windows.panel.0, windows.tip.0);
             STATE.with_borrow_mut(|s| s.active = true);
-            // The GPUI notice owns the modal action in production. Here only
-            // the host state and request deferral are driven on fixture HWNDs.
+            // Drive modal completion and request deferral on fixture HWNDs,
+            // without opening the native save dialog.
             let session = ink_windows::session();
-            STATE.with_borrow_mut(|s| s.camera_notice = true);
-            finish_capture_notice(session, false);
-            assert!(STATE.with_borrow(|s| s.active && !s.camera_notice));
-            STATE.with_borrow_mut(|s| s.camera_notice = true);
+            STATE.with_borrow_mut(|s| s.screenshot_busy = true);
+            assert!(finish_screenshot(session));
+            assert!(STATE.with_borrow(|s| s.active && !s.screenshot_busy));
+            STATE.with_borrow_mut(|s| s.screenshot_busy = true);
             assert!(request_overlay_close(input));
             assert!(STATE.with_borrow(|s| s.active));
-            finish_capture_notice(session, false);
-            assert!(!STATE.with_borrow(|s| s.active || s.camera_notice));
+            assert!(!finish_screenshot(session));
+            assert!(!STATE.with_borrow(|s| s.active || s.screenshot_busy));
             assert_eq!(IsWindowVisible(tip), 0);
             assert_eq!(IsWindowVisible(panel), 0);
 

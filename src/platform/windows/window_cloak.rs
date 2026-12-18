@@ -12,7 +12,7 @@ const DWM_CLOAKED_APP: u32 = 1;
 
 #[link(name = "dwmapi")]
 unsafe extern "system" {
-    fn DwmGetWindowAttribute(hwnd: HWND, attr: u32, value: *mut u32, size: u32) -> i32;
+    fn DwmGetWindowAttribute(hwnd: HWND, attr: u32, value: *mut std::ffi::c_void, size: u32) -> i32;
     fn DwmSetWindowAttribute(hwnd: HWND, attr: u32, value: *const u32, size: u32) -> i32;
     fn DwmFlush() -> i32;
 }
@@ -31,10 +31,18 @@ pub(super) fn cloak(hwnd: HWND, enable: bool) -> io::Result<()> {
 }
 
 pub(super) fn flags(hwnd: HWND) -> io::Result<u32> {
-    let mut value = 0;
+    let mut value = 0_u32;
     // SAFETY: The output storage is a DWORD and is live for the call.
-    hr(unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut value, 4) })?;
+    hr(unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut value).cast(), 4) })?;
     Ok(value)
+}
+
+#[cfg(test)]
+pub(super) fn frame_bounds(hwnd: HWND, bounds: &mut windows_sys::Win32::Foundation::RECT) -> bool {
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+    let bytes = std::mem::size_of_val(bounds) as u32;
+    // SAFETY: This attribute writes one RECT, exclusively borrowed for the call.
+    unsafe { DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut *bounds).cast(), bytes) == 0 }
 }
 
 pub(super) fn flush() -> io::Result<()> {

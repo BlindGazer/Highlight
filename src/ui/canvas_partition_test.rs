@@ -15,7 +15,10 @@ use std::{
 
 const VIEW: (i32, i32) = (7200, 4300);
 const SIDE: i32 = 256;
-const RGBA: u32 = 0xffff_ff80;
+const RGBA: u32 = 0xffff_ff6b;
+// The partition benchmarks use a synthetic 24-pixel stroke at scale 1,
+// preserving both the stress geometry and the measured batch thresholds.
+const STRESS_WIDTH: u8 = 24;
 
 struct Region {
     x: i32,
@@ -49,21 +52,23 @@ fn build_partition(
     scale: f32,
 ) -> Result<Vec<(Bounds<Pixels>, Path<Pixels>)>, String> {
     let pos = |x: f32, y: f32| origin + point(px(x / scale), px(y / scale));
+    let radius = f32::from(STRESS_WIDTH) * scale / 2.;
+    let pad = radius.ceil() as i32 + 1;
     regions
         .into_iter()
         .filter_map(|region| {
             let centers = points
                 .iter()
                 .copied()
-                .filter(|&p| region.intersects(p, p, 13));
+                .filter(|&p| region.intersects(p, p, pad));
             let segments = points
                 .windows(2)
                 .map(|p| (p[0], p[1]))
-                .filter(|&(a, b)| region.intersects(a, b, 13));
-            let builder = PathBuilder::from(stroke_union_contour(centers, segments, 12., pos))
+                .filter(|&(a, b)| region.intersects(a, b, pad));
+            let builder = PathBuilder::from(stroke_union_contour(centers, segments, radius, pos))
                 .with_style(PathStyle::Fill(FillOptions::non_zero()));
             // Keep results for nonempty regions only. A partition error must not be hidden.
-            let nonempty = points.windows(2).any(|p| region.intersects(p[0], p[1], 13));
+            let nonempty = points.windows(2).any(|p| region.intersects(p[0], p[1], pad));
             nonempty.then(|| {
                 builder
                     .build()
@@ -309,12 +314,12 @@ mod cull_lifecycle {
         }
     }
 
-    fn tile_mesh(points: &[Point], key: Key, (origin, scale): Viewport) -> Mesh {
+    fn tile_mesh(points: &[Point], key: Key, (origin, scale): Viewport, width: u8) -> Mesh {
         let region = tile(key);
         let mesh = tessellate_stroke_union(&stroke_union_contour(
             points.iter().copied().filter(|&p| region.intersects(p, p, PAD)),
             points.windows(2).map(|p| (p[0], p[1])).filter(|&(a, b)| Corridor::new(a, b).touches(key)),
-            12., |x, y| origin + point(px(x / scale), px(y / scale)),
+            f32::from(width) * scale / 2., |x, y| origin + point(px(x / scale), px(y / scale)),
         ).build(), &FillOptions::non_zero()).unwrap();
         // Cull in the same logical coordinate space used by the path. The tile
         // culling helper otherwise assumes input and bounds share pixel units.
@@ -347,7 +352,8 @@ mod cull_lifecycle {
 
         fn sync_mark(&mut self, mark: Option<&Mark>, viewport: Viewport) -> Result<BTreeSet<Key>, UseFullStroke> {
             let Some(Mark { style, geometry: Geometry::Stroke(points) }) = mark.filter(|m| {
-                m.style.brush == Brush::Marker && m.style.width.get() == 8
+                m.style.brush == Brush::Marker && matches!(m.style.width.get(), 8 | STRESS_WIDTH)
+                    && f32::from(m.style.width.get()) * viewport.1 <= 24.
             }) else {
                 *self = Self::default();
                 return Ok(BTreeSet::new());
@@ -368,7 +374,7 @@ mod cull_lifecycle {
             };
             let dirty = self.plan_dirty(&points[existing.saturating_sub(1)..])?;
             for &key in &dirty {
-                let mesh = tile_mesh(points, key, viewport);
+                let mesh = tile_mesh(points, key, viewport, style.width.get());
                 if mesh.indices.is_empty() {
                     self.tiles.remove(&key);
                 } else {
@@ -408,7 +414,7 @@ mod cull_lifecycle {
     const UP: Point = Point { x: 27, y: -53 };
 
     fn fixture_style() -> Style {
-        Style { brush: Brush::Marker, width: 8.try_into().unwrap(), rgb: [255; 3], ..Style::default() }
+        Style { brush: Brush::Marker, width: STRESS_WIDTH.try_into().unwrap(), rgb: [255; 3], ..Style::default() }
     }
 
     const HISTORY: [Point; 2] = [Point { x: -53, y: 55 }, Point { x: -27, y: 55 }];
@@ -539,7 +545,7 @@ mod cull_lifecycle {
     fn fixture_pixels_match(pixels: &[u32], phase: usize) -> bool {
         // Independently established once-blended white marker RGB on BG.
         let arm = pixel_at(pixels, -28, -18);
-        let expected = 0x93a4b1_u32;
+        let expected = 0x8295a4_u32;
         let channels_match = arm.to_be_bytes().into_iter().zip(expected.to_be_bytes())
             .all(|(actual, expected)| actual.abs_diff(expected) <= 2);
         let cap = |x, y, visible| pixel_at(pixels, x, y) == if visible { arm } else { BG };
@@ -639,8 +645,8 @@ mod cull_lifecycle {
 
     #[test]
     fn active_cache_fixture_rejects_premature_caps_and_double_blending() {
-        const INK: u32 = 0x93a4b1;
-        const DOUBLE_INK: u32 = 0xcad2d8;
+        const INK: u32 = 0x8295a4;
+        const DOUBLE_INK: u32 = 0xb6c1ca;
         let mut pixels = vec![BG; PIXEL_SIDE * PIXEL_SIDE];
         let set = |pixels: &mut [u32], x: i32, y: i32, color| {
             let m = PIXEL_SIDE as i32 / 2;
@@ -706,7 +712,7 @@ mod cull_lifecycle {
         let min = Point { x: points.iter().map(|p| p.x).min().unwrap(), y: points.iter().map(|p| p.y).min().unwrap() };
         let max = Point { x: points.iter().map(|p| p.x).max().unwrap(), y: points.iter().map(|p| p.y).max().unwrap() };
         for key in box_keys(min, max) {
-            let cold = tile_mesh(points, key, view);
+            let cold = tile_mesh(points, key, view, cache.snapshot.as_ref().unwrap().1.width.get());
             if cold.indices.is_empty() {
                 assert!(!cache.tiles.contains_key(&key), "unexpected cached tile {key:?}");
             } else {
@@ -819,7 +825,7 @@ mod cull_lifecycle {
         use super::super::super::{StrokePaths, coarse_stroke_comparison};
         assert!(!coarse_stroke_comparison());
         let view = (point(px(0.), px(0.)), 1.);
-        let style = Style { brush: Brush::Marker, width: 8.try_into().unwrap(), ..Style::default() };
+        let style = fixture_style();
         for (name, points) in long_stroke_fixtures() {
             assert_eq!(points.len(), 2048);
             let endpoint = if name == "spaced" { LyonPoint::new(3840.125, 266.375) }
@@ -1175,7 +1181,7 @@ mod cull_lifecycle {
                 for (i, (_, stored)) in tiled.history.iter().enumerate() {
                     let StoredStroke::Whole(paths) = stored else { panic!("plan left tiles at {i}") };
                     let [path] = paths.as_slice() else { panic!("expected one complete path at {i}") };
-                    assert_eq!(path.1, u32::from_be_bytes([250 + i as u8, 255, 255, 128]));
+                    assert_eq!(path.1, u32::from_be_bytes([250 + i as u8, 255, 255, 107]));
                     if mode == 1 { assert_eq!(paths.as_ptr(), prepared_allocations[i]); }
                     let entries = gpui_path_vertex_count(&path.0);
                     assert_eq!(entries, counts[i][0]);
@@ -1822,10 +1828,12 @@ fn build_polygon_partition(
 ) -> Result<Vec<(Bounds<Pixels>, Path<Pixels>)>, String> {
     // Approximation deliberately test-only: using a polygon is not equivalent
     // to lyon's flattening of the original cubic, even far from the seam.
+    let radius = f32::from(STRESS_WIDTH) * scale / 2.;
+    let pad = radius.ceil() as i32 + 1;
     let circle: [Vertex; 32] = std::array::from_fn(|i| {
         let angle = (i as f32) * std::f32::consts::TAU / 32.;
         let (sin, cos) = angle.sin_cos();
-        [12. * cos, -12. * sin]
+        [radius * cos, -radius * sin]
     });
     let physical = |p: Point| [p.x as f32, p.y as f32];
     regions
@@ -1850,13 +1858,13 @@ fn build_polygon_partition(
                     nonempty = true;
                 }
             };
-            for &p in points.iter().filter(|&&p| region.intersects(p, p, 13)) {
+            for &p in points.iter().filter(|&&p| region.intersects(p, p, pad)) {
                 let [x, y] = physical(p);
                 append(circle.iter().map(|[dx, dy]| [x + dx, y + dy]).collect());
             }
             for pair in points
                 .windows(2)
-                .filter(|p| region.intersects(p[0], p[1], 13))
+                .filter(|p| region.intersects(p[0], p[1], pad))
             {
                 let [ax, ay] = physical(pair[0]);
                 let [bx, by] = physical(pair[1]);
@@ -1865,7 +1873,7 @@ fn build_polygon_partition(
                 if len == 0. {
                     continue;
                 }
-                let (nx, ny) = (-dy * 12. / len, dx * 12. / len);
+                let (nx, ny) = (-dy * radius / len, dx * radius / len);
                 append(vec![
                     [ax + nx, ay + ny],
                     [bx + nx, by + ny],
@@ -2038,7 +2046,7 @@ impl Render for Stage {
                         let mark = Mark {
                             style: Style {
                                 brush: Brush::Marker,
-                                width: 8.try_into().unwrap(),
+                                width: STRESS_WIDTH.try_into().unwrap(),
                                 rgb: [255; 3],
                                 ..Style::default()
                             },
@@ -2095,7 +2103,7 @@ impl PixelProbe {
                 let colors = &colors[..PIXELS];
                 let crossing = colors[32 * SIDE_SAMPLE + 32];
                 // Once-blended white marker on BG; double blending would be much brighter.
-                assert!(crossing.to_be_bytes().into_iter().zip(0x93a4b1_u32.to_be_bytes()).all(|(a,b)| a.abs_diff(b) <= 2), "crossing #{crossing:06x}");
+                assert!(crossing.to_be_bytes().into_iter().zip(0x8295a4_u32.to_be_bytes()).all(|(a,b)| a.abs_diff(b) <= 2), "crossing #{crossing:06x}");
                 match phase {
                     0 => self.baseline = Some(colors.to_vec()),
                     1..=3 => {

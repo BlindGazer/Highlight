@@ -3,30 +3,9 @@ use windows_sys::{
     Win32::{
         Foundation::ERROR_SUCCESS,
         System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
-        UI::{
-            Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-            WindowsAndMessaging::{SPI_GETHIGHCONTRAST, SystemParametersInfoW},
-        },
     },
     core::w,
 };
-
-pub(super) fn high_contrast_enabled() -> bool {
-    let mut settings = HIGHCONTRASTW {
-        cbSize: size_of::<HIGHCONTRASTW>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: This is a read-only query with a writable HIGHCONTRASTW buffer.
-    let ok = unsafe {
-        SystemParametersInfoW(
-            SPI_GETHIGHCONTRAST,
-            settings.cbSize,
-            (&mut settings as *mut HIGHCONTRASTW).cast(),
-            0,
-        )
-    };
-    ok != 0 && settings.dwFlags & HCF_HIGHCONTRASTON != 0
-}
 
 /// Read the Windows app preference, not the desktop background or system chrome.
 /// Missing or invalid data is not a theme change; keep the last known value.

@@ -19,7 +19,7 @@ impl Brush {
     pub fn opacity(self) -> u8 {
         match self {
             Self::Pen => 255,
-            Self::Marker => 128,
+            Self::Marker => 107, // r3: 42% of 255, rounded to the nearest byte
         }
     }
 }
@@ -156,6 +156,11 @@ pub struct Drawing {
 }
 
 impl Drawing {
+    /// Closing would also discard completed marks that can still be redone.
+    pub fn has_work(&self) -> bool {
+        self.active.is_some() || !self.finished.is_empty() || !self.undone.is_empty()
+    }
+
     #[cfg(test)]
     pub(crate) fn history_counts(&self) -> (usize, usize, bool) {
         (self.finished.len(), self.undone.len(), self.active.is_some())

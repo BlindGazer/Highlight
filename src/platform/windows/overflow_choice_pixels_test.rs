@@ -1,7 +1,6 @@
 //! Inspect the actual toolbar after committing a hidden tool, not a preset layout.
 use super::*;
 use crate::ui::{ink_menu::Choice, toolbar::Button as Item};
-use gpui::AppContext;
 use more::{key, until};
 
 type Rect = [i32; 4];

@@ -4,7 +4,7 @@ use super::*;
 const EXTRA: [[&str;2];3] = [
     ["Контур и заливка фигуры", "Shape outline and fill"],
     ["Затемнение", "Dimming"],
-    ["Сделать снимок экрана (Win+Shift+S)", "Take a screenshot (Win+Shift+S)"],
+    ["Сохранить снимок экрана", "Save screenshot"],
 ];
 
 #[derive(Debug)]

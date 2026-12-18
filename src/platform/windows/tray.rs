@@ -1,16 +1,15 @@
 use std::io;
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT, S_OK, WPARAM},
+    System::LibraryLoader::GetModuleHandleW,
     UI::{
+        Controls::{LIM_SMALL, LoadIconMetric},
         Shell::{
             NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
             NIM_SETFOCUS, NIM_SETVERSION, NIN_SELECT, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
             NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
         },
-        WindowsAndMessaging::{
-            CreateIconFromResourceEx, DestroyIcon, GetCursorPos, HICON, LR_DEFAULTCOLOR, WM_APP,
-            WM_CONTEXTMENU,
-        },
+        WindowsAndMessaging::{DestroyIcon, GetCursorPos, HICON, WM_APP, WM_CONTEXTMENU},
     },
 };
 
@@ -216,88 +215,33 @@ struct Glyph(HICON);
 
 impl Glyph {
     fn new() -> io::Result<Self> {
-        // SAFETY: ICON is a DWORD-aligned, complete RT_ICON DIB: header, BGRA XOR bitmap,
-        // and a 1-bit AND mask. The API reads it synchronously and returns a non-shared icon.
-        let icon = unsafe {
-            CreateIconFromResourceEx(
-                ICON.as_ptr().cast(),
-                size_of_val(&ICON) as u32,
-                1,
-                0x0003_0000,
-                0,
-                0,
-                LR_DEFAULTCOLOR,
-            )
-        };
-        if icon.is_null() {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(Self(icon))
+        // SAFETY: NULL requests the current EXE, which remains loaded for this call.
+        let module = unsafe { GetModuleHandleW(std::ptr::null()) };
+        if module.is_null() {
+            return Err(io::Error::last_os_error());
         }
+        // GPUI and Explorer use the same group (ordinal 1 in packaging/highlight.rc).
+        // SAFETY: MAKEINTRESOURCEW(1) is an ordinal, not a string to dereference.
+        let mut icon = std::ptr::null_mut();
+        let hr = unsafe { LoadIconMetric(module, 1usize as *const u16, LIM_SMALL, &mut icon) };
+        if hr != S_OK || icon.is_null() {
+            return Err(io::Error::other(format!("LoadIconMetric: HRESULT {hr:#010x}")));
+        }
+        Ok(Self(icon))
     }
 }
 
 #[cfg(test)]
 #[test]
 fn startup_tray_glyph_loads_without_shell_registration() {
-    // Exercise the same resource conversion as startup. Never register an icon,
-    // create a window, or touch the user's notification area.
+    // Exercise the startup loader without registering with the shell.
     let glyph = Glyph::new().expect("Windows must accept Highlight's embedded RT_ICON");
     assert!(!glyph.0.is_null());
 }
 
 impl Drop for Glyph {
     fn drop(&mut self) {
-        // SAFETY: CreateIconFromResourceEx was called without LR_SHARED; Shell copied the icon.
+        // SAFETY: LoadIconMetric returns an owned icon; Shell copied it synchronously.
         unsafe { DestroyIcon(self.0) };
     }
 }
-
-// An amber marker stroke on a rounded graphite tile, with transparent corners.
-const PIXELS: [&[u8; 16]; 16] = [
-    b"..############..",
-    b".##############.",
-    b"################",
-    b"###########oo###",
-    b"##########oooo##",
-    b"#########ooooo##",
-    b"########ooooo###",
-    b"#######ooooo####",
-    b"######ooooo#####",
-    b"#####ooooo######",
-    b"####ooooo#######",
-    b"###ooooo########",
-    b"###oooo#########",
-    b"###oo###########",
-    b".##############.",
-    b"..############..",
-];
-const SIDE: usize = 32;
-const HEADER_WORDS: usize = 10;
-const MASK_OFFSET: usize = HEADER_WORDS + SIDE * SIDE;
-static ICON: [u32; MASK_OFFSET + SIDE] = {
-    let mut bits = [0; MASK_OFFSET + SIDE];
-    bits[0] = 40; // BITMAPINFOHEADER, BI_RGB
-    bits[1] = SIDE as u32;
-    bits[2] = (SIDE * 2) as u32; // Combined height of the XOR and AND bitmaps.
-    bits[3] = (32 << 16) | 1; // 32 bits per pixel, one plane.
-    let mut y = 0;
-    while y < SIDE {
-        let mut x = 0;
-        while x < SIDE {
-            let row = SIDE - 1 - y; // Positive DIB height means bottom-up.
-            bits[HEADER_WORDS + row * SIDE + x] = match PIXELS[y / 2][x / 2] {
-                b'o' => 0xffff_c64d,
-                b'#' => 0xff26_3145,
-                _ => {
-                    // One DWORD per mask row, MSB first in each byte.
-                    bits[MASK_OFFSET + row] |= 1 << (x / 8 * 8 + 7 - x % 8);
-                    0
-                }
-            };
-            x += 1;
-        }
-        y += 1;
-    }
-    bits
-};

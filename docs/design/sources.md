@@ -1,6 +1,6 @@
 # Highlight 3.4-r3 — источники и движение
 
-Утверждённая ревизия 3.4-r3. [Макет](index.html?view=approved) · [состояния RU](states-ru.png) · [состояния EN](states-en.png) · [тексты](copy.md) · [сравнительный лист](comparison.png) · [отдельный лист контекстных меню](context.png). Браузерная демонстрация не является функциональным прототипом или приёмкой EXE.
+Утверждённая ревизия 3.4-r3. [Макет](index.html?view=approved) · [состояния RU](sheets/base/states-ru.png) · [состояния EN](sheets/base/states-en.png) · [тексты](copy.md) · [сравнительный лист](sheets/base/comparison.png) · [отдельный лист контекстных меню](sheets/base/context.png). Браузерная демонстрация не является функциональным прототипом или приёмкой EXE.
 
 ## Что взято из публичных кадров
 

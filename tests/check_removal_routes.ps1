@@ -4,7 +4,8 @@ $ErrorActionPreference='Stop'
 function Check($condition,$message){if(!$condition){throw $message}}
 function Hash($path){(Get-FileHash -LiteralPath $path).Hash}
 Check (!([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'Expected normal token'
-$pkg=(Resolve-Path $Package).Path;Check ((Hash $pkg) -eq $PackageHash) 'Package hash mismatch';Check (!(Get-Process highlight -ErrorAction SilentlyContinue)) 'Existing Highlight: stop test, do not touch it'
+$pkg=(Resolve-Path -LiteralPath $Package).Path;Check ((Hash $pkg) -eq $PackageHash) 'Package hash mismatch';Check (!(Get-Process highlight -ErrorAction SilentlyContinue)) 'Existing Highlight: stop test, do not touch it'
+$expectedVersion = & "$PSScriptRoot/check_setup_version.ps1" -Package $pkg -Python $Python
 $peBytes=[IO.File]::ReadAllBytes($pkg);$offset=[BitConverter]::ToInt32($peBytes,60);Check ([BitConverter]::ToUInt16($peBytes,$offset+4) -eq 0x8664 -and [BitConverter]::ToUInt16($peBytes,$offset+24) -eq 0x20b) 'Setup is not AMD64 PE32+'
 $old=$env:HIGHLIGHT_SETUP_TEST_ROOT
 try {
@@ -12,7 +13,14 @@ try {
   $id=[guid]::NewGuid().ToString('N');$root=Join-Path $env:TEMP "Highlight-Setup-Test-$id";$key="HKCU:\Software\Highlight.Setup.Tests\$id";Check (!(Test-Path $root) -and !(Test-Path $key)) 'Collision';[void][IO.Directory]::CreateDirectory($root);$env:HIGHLIGHT_SETUP_TEST_ROOT=$root
   $app=Join-Path $root 'App path';$exe=Join-Path $app 'highlight.exe';$un=Join-Path $app 'unins000.exe';$programs=Join-Path $root 'Programs';$lnk=Join-Path $programs 'Highlight.lnk'
   $proc=Start-Process -FilePath $pkg -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$app`"" -Wait -PassThru;Check ($proc.ExitCode -eq 0) "Install failed: $root";Check ((Hash $exe) -eq $AppHash) 'Payload mismatch';$unHash=Hash $un
-  $reg=Get-ItemProperty -LiteralPath $key;Check ($reg.DisplayName -eq 'Highlight' -and $reg.DisplayVersion -eq (Get-Item $pkg).VersionInfo.ProductVersion.Trim() -and $reg.Publisher -eq 'Highlight contributors') 'Metadata mismatch';Check ($reg.InstallLocation -eq $app -and $reg.DisplayIcon.Trim('"') -eq $exe) 'Location/icon mismatch';Check ($reg.UninstallString -ceq ('"'+$un+'"')) 'Registered command mismatch'
+  if ($route -eq 'direct') {
+   $pick = Start-Process -FilePath $exe -ArgumentList '--check-document-pick' -Wait -PassThru
+   Check ($pick.ExitCode -eq 0) 'Installed document picker self-check failed'
+   Check ((Hash $exe) -eq $AppHash) 'App changed during self-check'
+  }
+  $reg=Get-ItemProperty -LiteralPath $key
+  Check ($reg.DisplayVersion -ceq $expectedVersion) 'Registered version differs from Cargo'
+  Check ($reg.DisplayName -eq 'Highlight' -and $reg.Publisher -eq 'Highlight contributors') 'Metadata mismatch';Check ($reg.InstallLocation -eq $app -and $reg.DisplayIcon.Trim('"') -eq $exe) 'Location/icon mismatch';Check ($reg.UninstallString -ceq ('"'+$un+'"')) 'Registered command mismatch'
   $link=(New-Object -ComObject WScript.Shell).CreateShortcut($lnk);Check ($link.TargetPath -eq $exe) 'Shortcut target mismatch';$ownBytes=(Get-ChildItem -LiteralPath $app -File|Measure-Object Length -Sum).Sum;$size=[int][math]::Ceiling($ownBytes/1024);Check ($reg.EstimatedSize -eq $size -or $reg.EstimatedSize -eq [math]::Ceiling(($ownBytes+(Get-Item $lnk).Length)/1024)) 'EstimatedSize mismatch'
   & $Python -B "$PSScriptRoot/probe_start_link.py";if($LASTEXITCODE){throw "Private desktop shortcut: $root"};$result=Join-Path $root 'link-pid.txt';$linkPid=[int][IO.File]::ReadAllText($result);Check ($linkPid -gt 0) 'Missing link PID';Write-Host "Shortcut PID $linkPid, executable $exe, EstimatedSize $size";[IO.File]::Delete($result)
   $data=Join-Path $app 'settings/dimming.txt';$draft=Join-Path $root 'user.bmp';$foreign=Join-Path $app 'user.txt';foreach($f in $data,$draft,$foreign){[IO.File]::WriteAllText($f,"test-$id")};$hash=Hash $data

@@ -200,6 +200,104 @@ fn gpui_addressed_mouse_hit_and_history() {
                     eprintln!("stroke {name}: count={} gesture={gesture} capture_released=true", marks.len());
                     previous = marks;
                 }
+
+                // Unlike a gesture seeded in Drawing, an addressed press owns native
+                // capture. Undo must release it and repaint before the matching up.
+                let press = |shortcut: &str| -> io::Result<()> {
+                    require(route_live(), "retired canvas before history command")?;
+                    let view = canvas_window::handle().ok_or_else(|| io::Error::other("missing canvas"))?;
+                    key(&cx, view, shortcut)
+                };
+                let painted = |count| {
+                    wait_for(&cx, "canvas did not paint the expected history", move || {
+                        let seen = NEXT_LIFECYCLE_PAINT.replace(Some(None));
+                        (seen == Some(Some(count))).then_some(())
+                    })
+                };
+                let c = ink_windows::client_screen_rect(canvas)?;
+                let start = POINT { x: c.left + (c.right - c.left) / 3, y: c.top + (c.bottom - c.top) / 2 };
+                let end = POINT { x: start.x + 36, y: start.y + 18 };
+                hit(start, canvas, canvas, toolbar, "cancel stroke")?;
+                NEXT_LIFECYCLE_PAINT.set(Some(None));
+                send(canvas, start, WM_LBUTTONDOWN, 1)?;
+                send(canvas, end, WM_MOUSEMOVE, 1)?;
+                painted(3).await?;
+                require(unsafe { GetCapture() } == canvas && snapshot().1, "missing live stroke before undo")?;
+                press("ctrl-z")?;
+                uncaptured()?;
+                painted(2).await?;
+                let (_, gesture, marks) = snapshot();
+                require(!gesture && marks == previous, "undo changed completed strokes")?;
+                send(canvas, end, WM_LBUTTONUP, 0)?;
+                let (_, gesture, marks) = snapshot();
+                require(!gesture && marks == previous, "release restored a canceled gesture")?;
+                eprintln!("live undo: paint=3->2 capture_released_before_up=true history_preserved=true");
+
+                press("ctrl-z")?;
+                painted(1).await?;
+                require(snapshot().2 == previous[..1], "undo did not leave only the marker")?;
+                hit(start, canvas, canvas, toolbar, "replacement stroke")?;
+                send(canvas, start, WM_LBUTTONDOWN, 1)?;
+                send(canvas, end, WM_LBUTTONUP, 0)?;
+                uncaptured()?;
+                painted(2).await?;
+                NEXT_LIFECYCLE_PAINT.set(None);
+                let (_, gesture, branch) = snapshot();
+                let final_point = Point { x: end.x - c.left, y: end.y - c.top };
+                require(!gesture && branch.len() == 2 && branch[0] == previous[0] && branch[1] != previous[1]
+                    && matches!(&branch[1].geometry, Geometry::Stroke(points) if points.last() == Some(&final_point)),
+                    "replacement stroke did not branch history")?;
+                press("ctrl-y")?;
+                require(snapshot().2 == branch, "redo restored the discarded branch")?;
+
+                // Check the native hit target independently: sending messages to
+                // the toolbar alone would not detect a hint intercepting input.
+                for (hint, neighbor) in [(Item::Pen, Item::Marker), (Item::Shape, Item::Palette), (Item::Camera, Item::Dim)] {
+                    let before = snapshot();
+                    require(ink_windows::focus_toolbar(hint), "cannot focus hint anchor")?;
+                    require(ink_windows::test_toolbar_has_focus(hint), "missing initial keyboard focus")?;
+                    // A pointer leave can arrive while the keyboard timer is pending.
+                    unsafe { SendMessageW(toolbar, ink_windows::WM_MOUSELEAVE, 0, 0); }
+                    let label = hint.spec(settings_window::language()).1;
+                    wait_for(&cx, "keyboard hint missing", || {
+                        ink_windows::test_visible_toolbar_hint(&cx).filter(|&text| text == label)
+                    }).await?;
+                    let rect = ink_windows::toolbar_anchor(toolbar, neighbor)?;
+                    let p = POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+                    hit(p, toolbar, canvas, toolbar, "neighbor with hint")?;
+                    require(route_live() && ink_windows::test_toolbar_has_focus(hint) && snapshot() == before
+                        && ink_windows::test_visible_toolbar_hint(&cx) == Some(label)
+                        && ink_windows::test_popup_handle().is_none() && toolbar_options::test_handle().is_none(),
+                        "hint changed state before press")?;
+                    send(toolbar, p, WM_LBUTTONDOWN, 1)?;
+                    let dismissed = ink_windows::test_visible_toolbar_hint(&cx).is_none();
+                    send(toolbar, p, WM_LBUTTONUP, 0)?;
+                    require(dismissed, "neighbor down did not dismiss the hint")?;
+                    uncaptured()?;
+                    drain_toolbar_commands(host.0);
+                    match neighbor {
+                        Item::Marker => require(before.0 == Brush::Pen && snapshot().0 == Brush::Marker, "marker not selected")?,
+                        Item::Palette => {
+                            let menu = wait_for(&cx, "palette missing", ink_windows::test_popup_handle).await?;
+                            let kind = menu.update(&mut cx.clone(), |v, _, _| v.menu()).map_err(io::Error::other)?;
+                            require(matches!(kind, crate::ui::ink_menu::Menu::Palette(_)), "wrong menu opened")?;
+                            key(&cx, menu, "escape")?;
+                        }
+                        Item::Dim => {
+                            let dim = wait_for(&cx, "dimming missing", toolbar_options::test_handle).await?;
+                            require(toolbar_options::expanded() == Some(Item::Dim), "wrong option opened")?;
+                            key(&cx, dim, "escape")?;
+                        }
+                        _ => unreachable!(),
+                    }
+                    wait_for(&cx, "neighbor did not retain or regain focus", || {
+                        (ink_windows::test_toolbar_has_focus(neighbor) && ink_windows::test_popup_handle().is_none()
+                            && toolbar_options::test_handle().is_none()).then_some(())
+                    }).await?;
+                    let (brush, gesture, marks) = snapshot();
+                    require(route_live() && !gesture && brush == Brush::Marker && marks == branch, "neighbor altered history or tool")?;
+                    eprintln!("{hint:?} -> {neighbor:?}: hint dismissed on down, action verified, focus returned, history preserved");
+                }
                 Ok(())
             }.await;
             // Teardown also releases any own capture after a failed assertion.
@@ -355,19 +453,100 @@ async fn wait_for<T>(cx: &gpui::AsyncApp, label: &str, mut inspect: impl FnMut()
     }
 }
 
+fn key<V: gpui::Render + 'static>(cx: &gpui::AsyncApp, view: gpui::WindowHandle<V>, key: &str) -> io::Result<()> {
+    // Dispatch can update the root via listeners; do not borrow it here.
+    let (foreground, handled) = gpui::AnyWindowHandle::from(view).update(&mut cx.clone(), |_, window, cx| {
+        let foreground = settings_window::hwnd(window).is_some_and(|hwnd| unsafe { GetForegroundWindow() == hwnd });
+        (foreground, foreground && window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx))
+    }).map_err(io::Error::other)?;
+    require(foreground, "owned fixture window is not foreground")?;
+    require(handled, "fixture key was not routed")
+}
+
+#[test]
+#[ignore = "opens owned GPUI markup windows; no physical input, file dialog or capture"]
+fn gpui_history_from_toolbar_and_popups() {
+    // Address GPUI directly; no dependence on Windows granting foreground activation.
+    fn press<V: gpui::Render + 'static>(cx: &gpui::AsyncApp, view: gpui::WindowHandle<V>, key: &str) -> io::Result<bool> {
+        gpui::AnyWindowHandle::from(view).update(&mut cx.clone(), |_, w, app| {
+            w.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), app)
+        }).map_err(io::Error::other)
+    }
+    run_fixture(|cx| async move {
+        let instance = unsafe { GetModuleHandleW(null_mut()) };
+        let class = WNDCLASSW { hInstance: instance, lpfnWndProc: Some(window_proc), lpszClassName: CLASS, ..Default::default() };
+        require(unsafe { RegisterClassW(&class) } != 0, "register history fixture")?;
+        let host = OwnedWindow::new(instance, WS_EX_TOOLWINDOW, null_mut(), false, (0, 0, 0, 0))?;
+        STATE.with_borrow_mut(|s| s.host = host.0);
+        let windows = Windows::create(instance, settings::DEFAULT)?;
+        let result = async {
+            let (_, toolbar, session) = open(&cx, &windows).await?;
+            let marks = || STATE.with_borrow(|s| s.drawing.marks().cloned().collect::<Vec<_>>());
+            STATE.with_borrow_mut(|s| {
+                for y in [20, 60] {
+                    assert!(s.drawing.begin(Button::Primary, Tool::Freehand, s.style, Point { x: 10, y }));
+                    assert_eq!(s.drawing.release(Button::Primary, Point { x: 90, y }), Some(true));
+                }
+            });
+            let both = marks();
+            let painted = |count| wait_for(&cx, "history not repainted", move || {
+                (NEXT_LIFECYCLE_PAINT.replace(Some(None)) == Some(Some(count))).then_some(())
+            });
+            NEXT_LIFECYCLE_PAINT.set(Some(None));
+            canvas_window::refresh().map_err(io::Error::other)?;
+            painted(2).await?;
+            let row = ink_windows::buttons_handle().unwrap();
+            let focused = row.update(&mut cx.clone(), |v, w, _| v.focus_command(Item::Camera, w)).map_err(io::Error::other)?;
+            require(focused == Item::Camera, "camera not in row")?;
+            STATE.with_borrow_mut(|s| s.screenshot_busy = true);
+            press(&cx, row, "ctrl-z")?;
+            require(marks() == both, "modal save changed history")?;
+            require(finish_screenshot(session), "save completion")?;
+            require(press(&cx, row, "ctrl-z")?, "camera did not handle undo")?;
+            painted(1).await?;
+            require(marks() == both[..1] && ink_windows::test_toolbar_items().is_some_and(|items|
+                items.iter().any(|i| i.button == Item::Camera && i.focused)), "camera undo or focus")?;
+            press(&cx, row, "ctrl-y")?;
+            painted(2).await?;
+            require(marks() == both, "camera redo")?;
+            for key in ["z", "ctrl-shift-z", "ctrl-alt-z"] {
+                press(&cx, row, key)?;
+                require(marks() == both, "wrong shortcut changed history")?;
+            }
+            row.update(&mut cx.clone(), |_, w, _| w.blur()).map_err(io::Error::other)?;
+            press(&cx, row, "ctrl-z")?;
+            require(marks() == both[..1], "unfocused row undo")?;
+            press(&cx, row, "ctrl-y")?;
+            require(marks() == both, "unfocused row redo")?;
+            let dpi = unsafe { GetDpiForWindow(toolbar) };
+            ink_windows::test_resize_toolbar(panel::scale(222, dpi))?;
+            wait_for(&cx, "More layout", || ink_windows::toolbar_anchor(toolbar, Item::More).ok()).await?;
+            ink_windows::TEST_PASSIVE_POPUPS.set(true);
+            ink_windows::open_overflow(&mut cx.clone(), None).map_err(io::Error::other)?;
+            let menu = wait_for(&cx, "More menu", ink_windows::test_popup_handle).await?;
+            press(&cx, menu, "ctrl-z")?;
+            require(marks() == both[..1] && ink_windows::test_popup_handle() == Some(menu), "menu undo")?;
+            require(ink_windows::close_popup(&mut cx.clone()), "close More")?;
+            toolbar_options::open(Item::More, true).map_err(io::Error::other)?;
+            let dim = wait_for(&cx, "Dimming", toolbar_options::test_handle).await?;
+            press(&cx, dim, "ctrl-y")?;
+            let focused = dim.update(&mut cx.clone(), |v, w, _| v.focus_ring_visible(w)).map_err(io::Error::other)?;
+            require(focused && marks() == both && toolbar_options::test_handle() == Some(dim) && ink_windows::session() == session,
+                "slider redo changed session or focus")
+        }.await;
+        ink_windows::TEST_PASSIVE_POPUPS.set(false);
+        windows.hide();
+        STATE.with_borrow_mut(|s| s.host = null_mut());
+        drop(windows);
+        drop(host);
+        require(unsafe { UnregisterClassW(CLASS, instance) } != 0, "release history fixture")?;
+        result
+    });
+}
+
 async fn check_overflow(cx: &gpui::AsyncApp) -> io::Result<()> {
     use crate::ui::ink_menu::Choice;
-    use gpui::{Keystroke, Render, WindowHandle};
-
-    fn key<V: Render + 'static>(cx: &gpui::AsyncApp, view: WindowHandle<V>, key: &str) -> io::Result<()> {
-        // Dispatch can update the root via listeners; do not borrow it here.
-        let (foreground, handled) = gpui::AnyWindowHandle::from(view).update(&mut cx.clone(), |_, window, cx| {
-            let foreground = settings_window::hwnd(window).is_some_and(|hwnd| unsafe { GetForegroundWindow() == hwnd });
-            (foreground, foreground && window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx))
-        }).map_err(io::Error::other)?;
-        require(foreground, "owned fixture window is not foreground")?;
-        require(handled, "fixture key was not routed")
-    }
+    use gpui::{Render, WindowHandle};
 
     fn repeat_escape<V: Render + 'static>(cx: &gpui::AsyncApp, view: WindowHandle<V>) -> io::Result<()> {
         let hwnd = view.update(&mut cx.clone(), |_, window, _| settings_window::hwnd(window))
@@ -711,7 +890,7 @@ async fn check_overflow(cx: &gpui::AsyncApp) -> io::Result<()> {
             eprintln!("More work width {} -> {} px, card {} -> {} px; same HWND and focus",
                 panel::scale(222, dpi), narrowed.right - narrowed.left,
                 before_narrow.right - before_narrow.left, after_narrow.right - after_narrow.left);
-            require(STATE.with_borrow(|s| s.active && !s.camera_notice && !s.picking && s.drawing.marks().next().is_none()
+            require(STATE.with_borrow(|s| s.active && !s.screenshot_busy && !s.picking && s.drawing.marks().next().is_none()
                 && (s.ink_selection, s.style, s.applied_dim, s.veil_muted) == before)
                 && ink_windows::session() == session, "expansion activated an action or changed the session")?;
 

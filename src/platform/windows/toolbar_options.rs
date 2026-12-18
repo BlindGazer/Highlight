@@ -1,4 +1,4 @@
-//! GPUI owns option windows; only placement and foreground detection use HWND.
+//! GPUI owns option windows; HWND identifies the live target for placement and keyboard routing.
 use super::{STATE, UI, ink_windows as ink, panel, settings_window};
 use crate::ui::{
     toolbar::Button,
@@ -6,19 +6,23 @@ use crate::ui::{
 };
 use gpui::{AppContext, WindowHandle, WindowKind, WindowOptions};
 use std::{cell::Cell, io};
-use windows_sys::Win32::UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetForegroundWindow};
+use windows_sys::Win32::{Foundation::HWND, UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetForegroundWindow}};
 thread_local! {
  static ID:Cell<u64>=const{Cell::new(0)};
- static LIVE:Cell<Option<(Button,WindowHandle<Options>)>>=const{Cell::new(None)};
+ static LIVE:Cell<Option<(Button,WindowHandle<Options>,HWND)>>=const{Cell::new(None)};
  static EXPLICIT:Cell<bool>=const{Cell::new(false)};
 }
 #[cfg(test)]
 pub(super) fn test_handle() -> Option<WindowHandle<Options>> {
-    LIVE.get().map(|(_, handle)| handle)
+    LIVE.get().map(|(_, handle, _)| handle)
+}
+
+pub(super) fn owns(hwnd: HWND) -> bool {
+    LIVE.get().is_some_and(|(_, _, current)| current == hwnd)
 }
 
 pub(super) fn expanded() -> Option<Button> {
-    LIVE.get().map(|(b, _)| b)
+    LIVE.get().map(|(b, _, _)| b)
 }
 
 pub(super) fn generation() -> Option<u64> {
@@ -28,7 +32,7 @@ pub(super) fn generation() -> Option<u64> {
 pub(super) fn reflow(cx: &mut gpui::AsyncApp, generation: u64, toolbar: windows_sys::Win32::Foundation::HWND,
     hidden: &[Button], work: Option<windows_sys::Win32::Foundation::RECT>,
 ) {
-    let Some((anchor, handle)) = LIVE.get() else { return };
+    let Some((anchor, handle, _)) = LIVE.get() else { return };
     if ID.get() != generation || EXPLICIT.get() { return; }
     let Some(hwnd) = handle.update(cx, |_, window, _| settings_window::hwnd(window)).ok().flatten() else { return };
     if unsafe { GetForegroundWindow() != hwnd } || ID.get() != generation { return; }
@@ -39,7 +43,16 @@ pub(super) fn reflow(cx: &mut gpui::AsyncApp, generation: u64, toolbar: windows_
         let Ok(button) = ink::toolbar_anchor(toolbar, anchor) else { return };
         let dpi = unsafe { GetDpiForWindow(toolbar) };
         let result = ink::reflow_dimming_client(hwnd, toolbar, button, work, dpi);
-        if result.is_ok() { return; }
+        if result.is_ok() {
+            if ink::session() == session && ID.get() == generation && !EXPLICIT.get()
+                && let Ok(rect) = ink::client_screen_rect(hwnd)
+            {
+                let _ = handle.update(cx, |view, window, cx| {
+                    view.reflow_drag(rect.left as f32, (rect.right - rect.left) as f32, window.scale_factor(), cx);
+                });
+            }
+            return;
+        }
     }
     if ink::session() != session || ID.get() != generation || EXPLICIT.get() { return; }
     hide();
@@ -51,7 +64,7 @@ pub(super) fn reflow(cx: &mut gpui::AsyncApp, generation: u64, toolbar: windows_
 pub(super) fn hide() {
     ID.set(ID.get().wrapping_add(1));
     EXPLICIT.set(false);
-    if let Some((_, h)) = LIVE.take() {
+    if let Some((_, h, _)) = LIVE.take() {
         if let Some(mut cx) = UI.with_borrow(Clone::clone) {
             let _ = h.update(&mut cx, |_, w, _| w.remove_window());
         }
@@ -71,7 +84,7 @@ fn queue(id: u64, e: Event) {
         if ID.get() != id || !STATE.with_borrow(|s| s.active) {
             return;
         }
-        let Some((b, h)) = LIVE.get() else { return };
+        let Some((b, h, _)) = LIVE.get() else { return };
         if matches!(e, Event::Blur)
             && (EXPLICIT.get()
                 || h.update(cx, |_, w, _| {
@@ -167,11 +180,13 @@ pub(super) fn open(button: Button, keyboard_focus: bool) -> gpui::Result<()> {
         let _ = h.update(&mut cx, |_, w, _| w.remove_window());
         return Ok(());
     }
-    LIVE.set(Some((button, h)));
+    LIVE.set(Some((button, h, std::ptr::null_mut())));
     let result = (|| -> gpui::Result<()> {
         let hwnd = h
             .update(&mut cx, |_, w, _| settings_window::hwnd(w))?
             .ok_or_else(|| io::Error::other("Missing GPUI window"))?;
+        if ID.get() != id { return Ok(()); }
+        LIVE.set(Some((button, h, hwnd)));
         ink::place_dimming_client(hwnd, anchor_hwnd, anchor, width, height, dpi)?;
         Ok(())
     })();

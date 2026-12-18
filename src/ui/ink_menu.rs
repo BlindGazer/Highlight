@@ -614,6 +614,7 @@ impl Render for InkMenu {
         for (index, (focus, item)) in self.controls.iter().enumerate() {
             let Item { choice: action, name, state } = *item;
             let picked = state.selected();
+            let hover = if picked { rgb(super::toolbar::selected_hover(dark)) } else { hover };
             let swatch = matches!(state, ItemState::Swatch(_));
             let overflow_camera = action == Choice::Overflow(Button::Camera);
             // Use the camera target's own border for its focus outline. Keep
@@ -767,12 +768,13 @@ impl Render for InkMenu {
             root = root.child(
                 row.px(px(if camera_focus_border { 6. } else { 7. }))
                     .children(
-                        icon.map(|path| div().size(px(24.)).flex_none().child(
-                            svg().path(path).size_full().text_color(if picked { selected_text } else { foreground }))),
+                        icon.map(|path| {
+                            let color = if picked { selected_text } else { foreground };
+                            let muted = action == Choice::Overflow(Button::Dim)
+                                && matches!(self.menu, Menu::Overflow { dim_enabled: false, .. });
+                            super::toolbar::command_icon(path, muted, color, surface)
+                        }),
                     )
-                    .when(matches!(action, Choice::Overflow(Button::Dim)) && matches!(self.menu, Menu::Overflow { dim_enabled: false, .. }), |e| {
-                        e.relative().child(div().absolute().left(px(9.)).text_size(px(24.)).child("╱"))
-                    })
                     .when(matches!(self.menu, Menu::Shape(_) | Menu::Width(_)), |e| {
                         e.child(menu_check(picked, contrast.is_some(), accent, selected_text))
                     })

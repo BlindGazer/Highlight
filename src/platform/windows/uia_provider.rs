@@ -13,7 +13,7 @@ use windows::{
             ProviderOptions_UseComThreading, UIA_E_ELEMENTNOTAVAILABLE, UIA_PATTERN_ID,
             UIA_PROPERTY_ID, UiaHostProviderFromHwnd, UiaReturnRawElementProvider,
             NavigateDirection, UiaRect, UiaRootObjectId, UIA_IsOffscreenPropertyId,
-            UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_WindowControlTypeId,
+            UIA_MenuControlTypeId, UIA_WindowControlTypeId,
         },
     },
     core::{HRESULT, IUnknown, IUnknownImpl, IUnknown_Vtbl, Interface, Result, implement},

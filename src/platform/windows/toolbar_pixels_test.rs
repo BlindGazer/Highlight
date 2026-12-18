@@ -404,16 +404,15 @@ fn probe_toolbar(pid: u32, host: HWND, model: &mpsc::Receiver<String>) -> io::Re
 #[ignore = "WGC of one authenticated owned toolbar from clean release; idle desktop only"]
 fn release_toolbar_marks_in_memory() {
     assert!(matches!(std::env::var("HIGHLIGHT_TOOLBAR_PIXELS").as_deref(), Ok("95D8F052" | "BBF8BD9E" | "622A8E36" | "C53CF335" | "A79099A9" | "DC1A8C2C" | "A72E134A" | "C086FFD6" | "C086FFD6-FIELDS" | "4CED8887" | "DA981DA8" | "BEA03462")));
-    let exe = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/target/release/build/highlight/b9153a70b33fe78f/out/highlight.exe"));
-    let clean = || ["settings", "drafts"].into_iter().all(|p| std::fs::symlink_metadata(exe.parent().unwrap().join(p))
-        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound));
-    assert!(clean());
+    let release = release_probe::current().expect("require a clean matching release");
+    let exe = release.exe.as_path();
     let mut existing = false;
     unsafe extern "system" fn check(hwnd: HWND, arg: LPARAM) -> i32 {
         if is_app_window(hwnd) { unsafe { *(arg as *mut bool) = true; } 0 } else { 1 }
     }
     let scanned = unsafe { EnumWindows(Some(check), (&mut existing as *mut bool) as LPARAM) };
     assert!(scanned != 0 && !existing, "existing Highlight instance or enumeration failure");
+    release_probe::clean(exe).unwrap();
     let mut app = std::process::Command::new(exe).current_dir(exe.parent().unwrap())
         .env("HIGHLIGHT_MARKUP_DIAGNOSTICS", "1").stderr(Stdio::piped()).spawn().expect("launch owned clean release");
     let stderr = app.stderr.take().unwrap();
@@ -428,7 +427,7 @@ fn release_toolbar_marks_in_memory() {
     let closed = close(&mut app);
     if closed.is_err() && app.try_wait().is_ok_and(|s| s.is_none()) { let _ = app.kill(); let _ = app.wait(); }
     reader.join().unwrap();
-    assert!(clean());
+    release_probe::clean(exe).unwrap();
     closed.unwrap();
     result.unwrap();
 }

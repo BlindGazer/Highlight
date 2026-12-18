@@ -138,12 +138,11 @@ def run():
         import winreg
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,'Software\\Highlight.Setup.Tests\\'+root.name[-32:],0,winreg.KEY_READ|winreg.KEY_WOW64_64KEY) as reg:loc=Path(winreg.QueryValueEx(reg,'InstallLocation')[0]).resolve(strict=True)
         check(root in loc.parents,'wrong registration');exe=loc/'highlight.exe'
+        migration = loc == root/'App path' and (root/'old drafts').is_dir()
         if args.migration_exe_sha256 is not None:
-            check(loc==root/'App path' and (root/'old drafts').is_dir() and os.getenv('HIGHLIGHT_CHECK_RESTORED_LEGACY')!='1','Missing migration fixture')
+            check(migration,'Missing migration fixture')
             check(exe.resolve(strict=True)==exe,'Redirected installed EXE')
             with exe.open('rb') as stream:verify_image(stream,args.migration_exe_sha256)
-        if os.getenv('HIGHLIGHT_CHECK_RESTORED_LEGACY')=='1':
-            check(loc==root/'App path' and (loc/'Highlight-Uninstall.exe').is_file() and not (loc/'unins000.exe').exists(),'not restored legacy');sh.file=str(exe)
         check(t.api(t.S,'ShellExecuteExW',t.I,C.POINTER(Execute))(C.byref(sh)) and sh.process,'link launch')
         try:
             check(t.matches_image(sh.process,exe),'wrong link image');pid=t.api(t.K,'GetProcessId',t.D,t.H)(sh.process)
@@ -153,40 +152,35 @@ def run():
                 return candidate[0] if candidate else None
             t.until(host)
             setting=loc/'settings'/'draft-folder.bin'
-            migration = loc==root/'App path' and (root/'old drafts').is_dir() and os.getenv('HIGHLIGHT_CHECK_RESTORED_LEGACY')!='1'
             if migration:check(setting.is_file(),'Migrated setting missing')
             if setting.is_file():
                 expected=setting.read_bytes().decode('utf-16-le')
-                if os.getenv('HIGHLIGHT_CHECK_RESTORED_LEGACY')=='1':
-                    def folder_edit():
-                        return next((t.child(h,20) for h,p,*_ in t.windows() if p==pid and t.child(h,20) and t.child(h,21)),None)
-                    edit=t.until(folder_edit);text=C.create_unicode_buffer(32768);t.msg(edit,0xd,len(text),C.addressof(text));check(text.value==(expected or 'Сохранение черновиков отключено'),'Startup draft folder mismatch')
+                def prefs():return next((h for h,p,_,title,_ in t.windows() if p==pid and title in ('Settings','Настройки') and t.visible(h)),None)
+                if not prefs():check(t.post(host(),0x8002,0,0x10203),'Cannot request Settings')
+                hwnd=t.until(prefs)
+                if not migration:
+                    check(settings_state(hwnd)[:2]==[True,bool(expected)],'Unexpected folder selection state')
                 else:
-                    def prefs():return next((h for h,p,_,title,_ in t.windows() if p==pid and title in ('Settings','Настройки') and t.visible(h)),None)
-                    if not prefs():check(t.post(host(),0x8002,0,0x10203),'Cannot request Settings')
-                    hwnd=t.until(prefs)
-                    if migration:
-                        check(expected in ('',str(root/'old drafts')),'Unexpected migration path')
-                        t.until(lambda:migration_state_matches(settings_state(hwnd),bool(expected)))
-                        if expected and args.migration_exe_sha256:
-                            fixture=root/'old drafts'/('Highlight-'+root.name[-32:]+'-00000000.bmp')
-                            check(fixture.resolve(strict=True)==fixture and fixture.stat().st_size==54+1024*512*4,'Unexpected HI fixture')
-                            with fixture.open('rb') as stream:verify_image(stream,'EF709CC1FA66073E52892B2506AF6F97B32140422B2B72A8AD2AD29240493BB0')
-                            from migration_tile_pixels import measure
-                            from probe_acceptance_windows import frame
-                            def own(h):
-                                check(h==hwnd and prefs()==h and t.matches_image(sh.process,exe),'Unexpected Settings HWND or image')
-                            def pixels(previous=None):return measure(frame(hwnd,own),previous)
-                            normal=t.until(pixels)
-                            zoom=t.api(t.U,'IsZoomed',t.I,t.H)
-                            check(not zoom(hwnd),'Settings already maximized')
-                            check(t.post(hwnd,0x112,0xf030,0),'Cannot maximize Settings')
-                            try:
-                                t.until(lambda:zoom(hwnd));t.until(lambda:pixels(normal));t.until(lambda:migration_state_matches(settings_state(hwnd),True))
-                            finally:
-                                check(t.post(hwnd,0x112,0xf120,0),'Cannot restore Settings')
-                            t.until(lambda:not zoom(hwnd));t.until(lambda:pixels()==normal);t.until(lambda:migration_state_matches(settings_state(hwnd),True))
-                    else:check(settings_state(hwnd)[:2]==[True,bool(expected)],'Unexpected folder selection state')
+                    check(expected in ('',str(root/'old drafts')),'Unexpected migration path')
+                    t.until(lambda:migration_state_matches(settings_state(hwnd),bool(expected)))
+                if expected and args.migration_exe_sha256:
+                    fixture=root/'old drafts'/('Highlight-'+root.name[-32:]+'-00000000.bmp')
+                    check(fixture.resolve(strict=True)==fixture and fixture.stat().st_size==54+1024*512*4,'Unexpected HI fixture')
+                    with fixture.open('rb') as stream:verify_image(stream,'EF709CC1FA66073E52892B2506AF6F97B32140422B2B72A8AD2AD29240493BB0')
+                    from migration_tile_pixels import measure
+                    from probe_acceptance_windows import frame
+                    def own(h):
+                        check(h==hwnd and prefs()==h and t.matches_image(sh.process,exe),'Unexpected Settings HWND or image')
+                    def pixels(previous=None):return measure(frame(hwnd,own),previous)
+                    normal=t.until(pixels)
+                    zoom=t.api(t.U,'IsZoomed',t.I,t.H)
+                    check(not zoom(hwnd),'Settings already maximized')
+                    check(t.post(hwnd,0x112,0xf030,0),'Cannot maximize Settings')
+                    try:
+                        t.until(lambda:zoom(hwnd));t.until(lambda:pixels(normal));t.until(lambda:migration_state_matches(settings_state(hwnd),True))
+                    finally:
+                        check(t.post(hwnd,0x112,0xf120,0),'Cannot restore Settings')
+                    t.until(lambda:not zoom(hwnd));t.until(lambda:pixels()==normal);t.until(lambda:migration_state_matches(settings_state(hwnd),True))
         finally:
             try:
                 close_link_process(sh.process, exe)

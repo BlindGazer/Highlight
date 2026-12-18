@@ -11,10 +11,11 @@
 <stop offset="1" stop-color="#ffdc38"/>
 </linearGradient>
 </defs>
-<path d="M5 38h34l-4 7H2Z" fill="url(#ink)"/>
-<path d="M5 37l4-10 12 8-5 5H5Z" fill="#15345a"/>
+<path d="M2 39h37l-4 6H2Z" fill="url(#ink)"/>
+<path d="M2 39v-3l4-10 6-3 4 16Z" fill="#bceaff"/>
+<path d="M5 39v-3l4-10 12 9-5 4Z" fill="#15345a"/>
 <path d="M9 27 29 5a5 5 0 0 1 7 0l7 7a5 5 0 0 1 0 7L21 39 8 27Z" fill="url(#body)"/>
 <path d="M15 21 29 7Q32 4 34 6L17 23Z" fill="#75e6fb"/>
 <path d="M9 26l3-3 13 12-4 4z" fill="#0d3976"/>
-<path d="M9 26l12 13-7-2-5-5Z" fill="#d7edff"/>
+<path d="M12 29l9 10-5-2-4-4Z" fill="#d7edff"/>
 </svg>

@@ -4,7 +4,7 @@ if (!view || view === 'controls') {
   const tr = (ru,en=copy[ru]) => ui === 'en' ? en : ru;
   const root = document.querySelector('main');
   root.id = 'atlas'; root.lang = 'ru';
-  document.title = 'Highlight · 3.6.1-r3 · Проект';
+  document.title = 'Highlight · 3.6.1-r3';
   const pages = {
     overview:'Макеты контролов', tools:'Панель', colors:'Цвет', widths:'Толщина', shape:'Фигуры', canvas:'Холст', compare:'Сравнение',
     dim:'Затемнение', tips:'Подсказки', fit:'Тесная раскладка', tray:'Трей', settings:'Настройки',
@@ -312,9 +312,9 @@ if (!view || view === 'controls') {
   const single = params.get('theme');
   const pair = s => `<article id="${s.id}"><h2><a href="${link(s.page,s.id)}">${s.id}</a>${s.name}</h2><div class="pair">${single==='dark'?'':frame(s,false)}${single==='light'?'':frame(s,true)}</div></article>`;
   const comparison = `<div class="references">
-    <figure><img src="snipping-crop.png" alt="Панель Ножниц"><strong>01 · Ножницы / Microsoft Support</strong><p>Один ряд, группы действий и отдельная отметка выбранного инструмента. В Highlight вместо двух значков видны сам цвет и толщина. Камера — команда, не режим.</p></figure>
+    <figure><img src="assets/snipping-crop.png" alt="Панель Ножниц"><strong>01 · Ножницы / Microsoft Support</strong><p>Один ряд, группы действий и отдельная отметка выбранного инструмента. В Highlight вместо двух значков видны сам цвет и толщина. Камера — команда, не режим.</p></figure>
     ${frame(all.find(s=>s.id==='D30f'),false)}
-    <figure><img src="photos-crop.png" alt="Настройки Photos"><strong>02 · Фотографии / Windows Latest · 08.09.2024</strong><p>Заголовки, нейтральные карточки и действия справа. В Highlight нет навигации Photos. После предпросмотра — отдельный флажок для снимков. Изначально он снят.</p><p><a href="sources.md">Источники, вырезки и движение</a></p></figure>
+    <figure><img src="assets/photos-crop.png" alt="Настройки Photos"><strong>02 · Фотографии / Windows Latest · 08.09.2024</strong><p>Заголовки, нейтральные карточки и действия справа. В Highlight нет навигации Photos. После предпросмотра — отдельный флажок для снимков. Изначально он снят.</p><p><a href="sources.md">Источники, вырезки и движение</a></p></figure>
     ${frame(all.find(s=>s.id==='K0'),true)}
     </div>`;
   // Один основной PNG на каждую пару тем. Сначала неизменённые листы и сценарии с заданным порядком.
@@ -341,11 +341,13 @@ if (!view || view === 'controls') {
     const first=sheets[`${key}-2`]?3:2;
     extra.forEach((s,i)=>raster.set(s.id,`${key}-${first+Math.floor(i/batch)}`));
   }
-  const images=id=>['ru','en'].map(l=>`<a href="controls-${raster.get(id)}-${l}.png">PNG ${l.toUpperCase()}</a>`).join(' / ');
-  const matrix = `<table><thead><tr><th>Экран</th><th>Контрол и состояние</th><th>HTML · обе темы</th><th>Растр · обе темы</th></tr></thead><tbody>${all.map(s=>`<tr><td>${pages[s.page]}</td><td>${s.name}</td><td><a href="${link(s.page,s.id,'ru')}">${s.id} RU</a> / <a href="${link(s.page,s.id,'en')}">EN</a></td><td>${images(s.id)}</td></tr>`).join('')}</tbody></table>`;
-  root.innerHTML=`<header><div class="tag">Highlight · 3.6.1-r3 · проект, не утверждён</div><h1>${pages[page]}</h1><p>Макет, не кадры приложения. Выбор — отметка, фокус — рамка. Цифры и названия кадров не входят в интерфейс.</p>
+  const images=({page,id})=>['ru','en'].map(l=>`<a href="sheets/${page}/controls-${raster.get(id)}-${l}.png">PNG ${l.toUpperCase()}</a>`).join(' / ');
+  const matrix = `<table><thead><tr><th>Экран</th><th>Контрол и состояние</th><th>HTML · обе темы</th><th>Растр · обе темы</th></tr></thead><tbody>${all.map(s=>`<tr><td>${pages[s.page]}</td><td>${s.name}</td><td><a href="${link(s.page,s.id,'ru')}">${s.id} RU</a> / <a href="${link(s.page,s.id,'en')}">EN</a></td><td>${images(s)}</td></tr>`).join('')}</tbody></table>`;
+  root.innerHTML=`<header><div class="tag">Highlight · 3.6.1-r3</div><h1>${pages[page]}</h1><p>Макет, не кадры приложения. Выбор — отметка, фокус — рамка. Цифры и названия кадров не входят в интерфейс.</p>
     <div class="filters"><label>Раздел <select id="pages">${Object.entries(pages).map(([key,name])=>`<option value="${key}" ${key===page?'selected':''}>${name}</option>`).join('')}</select></label><a href="${link(page,selected?.id,'ru')}">RU</a><a href="${link(page,selected?.id,'en')}">EN</a><a href="${link('matrix')}">Все состояния (${all.length})</a><a href="controls.md">Размеры и границы</a><a href="?view=approved&lang=${ui}">Эталон 3.4-r3</a></div>
-    <nav class="sections">${Object.entries(pages).filter(([k])=>k!=='matrix').map(([k,name])=>`<a href="${link(k)}" ${k===page?'aria-current="page"':''}>${name}</a>`).join('')}</nav>
+    <nav class="sections">${Object.entries(pages).filter(([k])=>k!=='matrix').map(([k,name])=>`<a href="${link(k)}" ${k===page?'aria-current="page"':''}>${name}</a>`).join('')}
+      <a href="app-icon/highlight-icon.png" lang="${ui}">${tr('Значок приложения и трея · проект','App and tray icon · draft')}</a>
+    </nav>
     ${selected?`<a href="${link(page)}">Весь раздел</a>`:''}</header>${page==='overview'?`<div class="overview">${overview.map(preview).join('')}</div>`:page==='compare'?comparison:page==='matrix'?matrix:filtered.map(pair).join('')}`;
   root.querySelector('#pages').onchange=e=>location.href=link(e.target.value);
   function layout() {

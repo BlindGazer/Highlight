@@ -100,17 +100,11 @@ class ReleasePolicy(unittest.TestCase):
             with self.assertRaises(ValueError):
                 p.preview_tag(branch)
 
-    def test_merge_removes_preview_tag_and_release_only(self):
-        head = dict(ref='feature/h1-mvp', repo=dict(full_name=REPO))
-        pr = dict(head=head, state='closed', merged=True, base=dict(ref='main'))
+    def test_automatic_event_cannot_act_for_the_owner(self):
         with patch.object(p, 'GitHub') as gh:
-            api = gh.return_value
-            owned = dict(id=5, prerelease=True, body='Highlight preview for PR #2', target_commitish=SHA)
-            api.releases.return_value = [dict(owned, tag_name='mvp'), dict(owned, tag_name='v1.2.3-alpha.1')]
-            api.api.side_effect = [pr, pr, [dict(ref='refs/tags/mvp', object=dict(type='commit', sha=SHA))], None, None]
-            p.reconcile(dict(number=2, pull_request=pr), REPO)
-            deletes = [c.args[0] for c in api.api.call_args_list if c.args[1:] == ('DELETE',)]
-            self.assertEqual(deletes, ['git/refs/tags/mvp', 'releases/5'])
+            p.reconcile(dict(number=2, action='closed'), REPO)
+            p.reconcile(dict(workflow_run=dict(event='pull_request', conclusion='success')), REPO, 'sha256:tested')
+            gh.assert_not_called()
 
     def test_cleanup_respects_marker_namespace_and_live_state(self):
         api = Mock()
@@ -150,42 +144,6 @@ class ReleasePolicy(unittest.TestCase):
         self.assertEqual(calls[2].args, ('releases/4', 'DELETE'))
         self.assertEqual((calls[3].kwargs['tag_name'], calls[3].kwargs['target_commitish']), (tag, SHA))
         self.assertEqual(api.upload.call_count, 2)
-
-    def test_two_pushes_use_matching_notes_and_binaries_and_ignore_late_run(self):
-        first, second = 'a' * 40, 'b' * 40
-        branch = 'feature/h1-mvp'
-        def notes(sha):
-            return f'## Русский\n- Сборка {sha}\n\n## English\n- Build {sha}'
-        def assets(sha):
-            return {name.split('/')[-1]: (name + sha).encode() for name in FILES}
-        def event(sha, result='success'):
-            return dict(workflow_run=dict(path='.github/workflows/windows-exe.yml', conclusion=result,
-                        head_repository=dict(full_name=REPO), event='pull_request', pull_requests=[dict(number=2)],
-                        head_sha=sha, head_branch=branch, id=1 if sha == first else 2, run_attempt=1))
-        def read_git(cmd, *args):
-            if cmd == 'diff':
-                return b''
-            self.assertEqual((cmd, args), ('show', (head + ':' + p.NOTES,)))
-            return notes(head).encode()
-        with patch.object(p, 'GitHub') as gh, patch.object(p, 'git', side_effect=read_git), patch.object(p, 'fetch'), patch.object(p, 'cargo_version', return_value='1.0.0'), patch.object(p, 'candidate_files') as qualify, patch.object(p, 'publish') as publish, patch.object(p, 'remove_old'):
-            api = gh.return_value
-            def query(path):
-                if path == 'pulls/2':
-                    return dict(head=dict(repo=dict(full_name=REPO), ref=branch, sha=head), state='open', base=dict(ref='main'))
-                self.assertEqual(path, f'actions/runs/{1 if head == first else 2}/artifacts?name=candidate-1')
-                return dict(artifacts=[dict(id=3, digest='digest', expired=False)])
-            api.api.side_effect = query
-            for head in (first, second):
-                qualify.return_value = ({}, assets(head))
-                if head == second:
-                    with self.assertRaisesRegex(ValueError, 'Unexpected producer'):
-                        p.reconcile(event(head, 'failure'), REPO)
-                    self.assertEqual(publish.call_count, 1)
-                p.reconcile(event(head), REPO, 'digest')
-                self.assertEqual(publish.call_args.args[1:6], ('mvp', head, 'Highlight preview for PR #2\n\n' + notes(head), True, assets(head)))
-            p.reconcile(event(first), REPO)
-            self.assertEqual(publish.call_count, 2)
-            self.assertEqual(qualify.call_count, 2)
 
     def test_do_not_replace_moved_tag_or_foreign_preview(self):
         tag = 'mvp'

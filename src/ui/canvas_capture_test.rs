@@ -423,9 +423,9 @@ impl StrokeProbe {
                     }
                     1 | 2 if straight != 0 && (end == BG) == (self.phase == 1) => {
                         eprintln!("marker phase={} straight=#{straight:06X} crossing=#{corner:06X} end=#{end:06X} loop-interior=#{loop_interior:06X}", self.phase);
-                        // Both centers lie on the same black crossbar. One 50% white
+                        // Both centers lie on the same black crossbar. One 42% white
                         // pass is gray, and overlapping segments must not lighten it.
-                        if !(0x707070..=0x909090).contains(&straight)
+                        if !(0x5b5b5b..=0x7b7b7b).contains(&straight)
                             || straight.abs_diff(corner) > 0x010101
                             || loop_interior != BG
                         {
@@ -558,14 +558,14 @@ fn comparison_layer_preserves_alpha_and_order_in_memory() {
         crate::windows::render_comparison_layer(pixels, 32, 32, marks).unwrap();
     };
     render(&mut pixels, std::slice::from_ref(&red));
-    assert_eq!(pixels[at], 0x8080_0000);
+    assert_eq!(pixels[at], 0x6b6b_0000);
     let bmp = comparison_bmp(32, 32, &pixels);
-    assert_eq!(bmp[122 + at * 4..][..4], [0, 0, 255, 128]);
+    assert_eq!(bmp[122 + at * 4..][..4], [0, 0, 255, 107]);
     assert_eq!(bmp[bmp.len()-4..], [0; 4]);
     render(&mut pixels, &[red.clone(), blue.clone()]);
-    assert_eq!(pixels[at], 0xc040_0080);
+    assert_eq!(pixels[at], 0xa93e_006b);
     render(&mut pixels, &[blue, red]);
-    assert_eq!(pixels[at], 0xc080_0040);
+    assert_eq!(pixels[at], 0xa96b_003e);
     render(&mut pixels, &[]);
     assert!(pixels.iter().all(|pixel| *pixel == 0));
 }
@@ -678,15 +678,15 @@ impl LayerProbe {
             // Live pen disappears first; completed markers then undo and redo
             // independently of the live tail on successive raster layers.
             let (overlap, right) = match self.phase {
-                0 => (0xc9d1d8, INK),
-                1 => (0xc9d1d8, 0x93a4b1),
-                2 => (0xc9d1d8, BG),
-                3 => (0x93a4b1, BG),
-                4 => (0xc9d1d8, BG),
+                0 => (0xb6c1ca, INK),
+                1 => (0xb6c1ca, 0x8295a4),
+                2 => (0xb6c1ca, BG),
+                3 => (0x8295a4, BG),
+                4 => (0xb6c1ca, BG),
                 _ => unreachable!(),
             };
             if let Some((_, _, [single, middle, active, background])) = frame
-                && matches(single, 0x93a4b1) && matches(middle, overlap)
+                && matches(single, 0x8295a4) && matches(middle, overlap)
                 && matches(active, right) && background == BG
             {
                 eprintln!("layer phase={}: single={single:06x} overlap={middle:06x} right={active:06x}", self.phase);
@@ -1107,7 +1107,8 @@ fn long_stroke_fixtures() -> [(&'static str, Vec<Point>); 2] {
 
 #[test]
 fn long_stroke_uses_wide_indices_without_changing_short_strokes() {
-    let mut style = Style { brush: Brush::Marker, width: 8.try_into().unwrap(), ..Style::default() };
+    // Keep the original 12-pixel-radius stress contour, not a menu preset.
+    let mut style = Style { brush: Brush::Marker, width: 24.try_into().unwrap(), ..Style::default() };
     let fill = FillOptions::non_zero();
     let origin = point(px(0.), px(0.));
     for (name, points) in long_stroke_fixtures() {
@@ -1132,6 +1133,7 @@ fn long_stroke_uses_wide_indices_without_changing_short_strokes() {
         assert_eq!(paths[0].1.to_be_bytes()[3], style.brush.opacity());
     }
 
+    style.width = 8.try_into().unwrap();
     let crossing = [Point { x: 0, y: 0 }, Point { x: 80, y: 80 },
         Point { x: 0, y: 80 }, Point { x: 80, y: 0 }];
     for brush in [Brush::Pen, Brush::Marker] {
@@ -1139,8 +1141,8 @@ fn long_stroke_uses_wide_indices_without_changing_short_strokes() {
         for scale in [1., 2.25] {
             let origin = point(px(12.), px(-36.));
             let pos = |x: f32, y: f32| point(origin.x + px(x / scale), origin.y + px(y / scale));
-            let (diameter, alpha) = stroke_metrics(brush, f32::from(style.width.get()));
-            let old = legacy_short_stroke_path(&crossing, diameter / 2., pos);
+            let alpha = if brush == Brush::Pen { 255 } else { 107 };
+            let old = legacy_short_stroke_path(&crossing, 4. * scale, pos);
             let mark = Mark { style, geometry: Geometry::Stroke(crossing.to_vec()) };
             let paths = build_paths_with_stroke_fill(&mark, origin, scale, fill);
             assert_eq!(paths.len(), 1);
@@ -1357,10 +1359,52 @@ fn sweep_sample_hits(mesh: &VertexBuffers<LyonPoint, u32>, sample: LyonPoint) ->
 }
 
 #[test]
+fn stroke_joins_and_release_tip_have_single_coverage_with_short_and_long_history() {
+    let origin = point(px(0.), px(0.));
+    for brush in [Brush::Pen, Brush::Marker] {
+        for width in [2u8, 8] {
+            let style = Style { brush, width: width.try_into().unwrap(), ..Style::default() };
+            let (diameter, alpha) = stroke_metrics(brush, f32::from(width), 1.);
+            assert_eq!(alpha == 255, brush == Brush::Pen);
+            assert!(alpha > 0);
+            for count in [1, 128] {
+                let mut drawing = Drawing::default();
+                for y in 0..count {
+                    assert!(drawing.begin(Button::Primary, Tool::Freehand, style, Point { x: -80, y }));
+                    drawing.release(Button::Primary, Point { x: -40, y });
+                }
+                let points = [(0, 0), (20, 20), (40, 40), (40, 120), (120, 120),
+                    (120, 40), (40, 40), (80, 0), (150, 0)].map(|(x, y)| Point { x, y });
+                assert!(drawing.begin(Button::Primary, Tool::Freehand, style, points[0]));
+                for &p in &points[1..8] { assert!(drawing.drag(p)); }
+                let mut cache = StrokePaths::default();
+                cache.sync(&drawing.marks().cloned().collect::<Vec<_>>(), origin, 1.);
+                assert_eq!(drawing.release(Button::Primary, points[8]), Some(true));
+                let marks: Vec<_> = drawing.marks().cloned().collect();
+                assert_eq!(cache.sync(&marks, origin, 1.), count as usize);
+                let (last, paths) = cache.paths.last().unwrap();
+                assert_eq!(last.geometry, Geometry::Stroke(points.to_vec()));
+                assert_eq!(paths.len(), 1);
+                assert_eq!(paths[0].1.to_be_bytes()[3], alpha);
+                let contour = stroke_union_contour(points.iter().copied(), points.windows(2).map(|p| (p[0], p[1])),
+                    diameter / 2., |x, y| point(px(x), px(y))).build();
+                let mesh = tessellate_stroke_union(&contour, &FillOptions::non_zero()).unwrap();
+                assert_eq!(gpui_path_vertex_count(&paths[0].0), mesh.indices.len());
+                for (x, y, hits) in [(20., 20., 1), (40., 40., 1), (40., 120., 1),
+                    (80., 80., 0), (115., 0., 1), (150., 0., 1)] {
+                    assert_eq!(sweep_sample_hits(&mesh, LyonPoint::new(x + 0.123, y + 0.456)), hits,
+                        "{brush:?} width {width} history {count} at {x}/{y}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "CPU-only Lyon sweep comparison, no GUI"]
 fn compare_long_stroke_sweep_orientations() {
     use lyon_tessellation::Orientation;
-    let style = Style { brush: Brush::Marker, width: 8.try_into().unwrap(), ..Style::default() };
+    let style = Style { brush: Brush::Marker, width: 24.try_into().unwrap(), ..Style::default() };
     let origin = point(px(0.), px(0.));
     let fill = FillOptions::non_zero();
     let orientations = [Orientation::Vertical, Orientation::Horizontal];

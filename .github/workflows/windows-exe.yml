@@ -35,7 +35,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check the proposed merge and release policy
+      - name: Check the proposed merge ${{ github.sha }} and release policy
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
@@ -48,6 +48,10 @@ jobs:
 
   package:
     needs: check
+    outputs:
+      archive_id: ${{ steps.archive.outputs.artifact-id }}
+      archive_hash: ${{ steps.archive.outputs.artifact-digest }}
+      archive_url: ${{ steps.archive.outputs.artifact-url }}
     if: >-
       github.event_name == 'push' || (github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
@@ -76,7 +80,8 @@ jobs:
           & ./packaging/build.ps1 -ExpectedSha256 $hash
           if ((Get-FileHash $app).Hash -ne $hash) { throw 'Portable changed during packaging' }
           python -B scripts/release/publish.py manifest
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - id: archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: candidate-${{ github.run_attempt }}
           path: |
@@ -85,3 +90,36 @@ jobs:
             target/local-preview/manifest.json
           if-no-files-found: error
           retention-days: 14
+
+  qualification:
+    needs: package
+    if: github.event_name == 'pull_request'
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/installer.yml
+    with:
+      run_id: ${{ format('{0}', github.run_id) }}
+      commit: ${{ github.event.pull_request.head.sha }}
+      archive_id: ${{ needs.package.outputs.archive_id }}
+      archive_hash: ${{ needs.package.outputs.archive_hash }}
+
+  candidate:
+    name: Highlight / Кандидат PR
+    if: always() && github.event_name == 'pull_request'
+    needs: [check, package, qualification]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Report this attempt, even if the installer failed
+        env:
+          CHECK: ${{ needs.check.result }}
+          PACKAGE: ${{ needs.package.result }}
+          INSTALLER: ${{ needs.qualification.result }}
+          ARCHIVE_ID: ${{ needs.package.outputs.archive_id }}
+          ARCHIVE_HASH: ${{ needs.package.outputs.archive_hash }}
+          ARCHIVE_URL: ${{ needs.package.outputs.archive_url }}
+        run: python3 -I -B scripts/release/publish.py candidate

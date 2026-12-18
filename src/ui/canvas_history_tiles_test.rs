@@ -45,14 +45,8 @@ impl Area {
             bottom = bottom.max(i64::from(p.y));
         }
         let width = i64::from(mark.style.width.get());
-        let radius_twice =
-            if matches!(&mark.geometry, Geometry::Stroke(_)) && mark.style.brush == Brush::Marker {
-                3 * width
-            } else {
-                width
-            };
         // Round up the radius plus the renderer's half-pixel antialiasing reach.
-        let pad = (radius_twice + 2) / 2;
+        let pad = (width + 2) / 2;
         Some(Self {
             left: left - pad,
             top: top - pad,

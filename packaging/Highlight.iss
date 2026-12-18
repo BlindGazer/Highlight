@@ -213,19 +213,14 @@ begin
  finally CryptRelease(Provider,0);end;
 end;
 function Identity(I:Integer; ForDelete:Boolean):String;
-var H:THandle; F:TFileInfo; A:Cardinal;
+var H:THandle; F:TFileInfo; A,Share:Cardinal;
 begin
- Result:='';A:=$80000000;if ForDelete then A:=A or $10000;
- H:=OpenFileNative(Owned(I),A,1,0,3,$00200000,0);if H=THandle(-1) then exit;
+ Result:='';A:=$80000000;Share:=1;
+ if ForDelete then begin A:=A or $10000;Share:=0;end;
+ H:=OpenFileNative(Owned(I),A,Share,0,3,$00200000,0);if H=THandle(-1) then exit;
  Handles[I]:=H;if (InfoNative(H,F)=0) or ((F.Attr and $410)<>0) then exit;
  Result:=HashHandle(H);if Length(Result)<>64 then begin Result:='';exit;end;
  Result:=Format('%x:%x:%x:%x:%x:',[F.Volume,F.IndexHi,F.IndexLo,F.CHi,F.CLo])+Result;
-end;
-procedure RemoveRegistration();
-var I:Integer;
-begin
- for I:=0 to 2 do RegDeleteValue(HKCU,Key,'Owned'+IntToStr(I));
- RegDeleteValue(HKCU,Key,'DisplayName');RegDeleteValue(HKCU,Key,'DisplayVersion');RegDeleteValue(HKCU,Key,'Publisher');RegDeleteValue(HKCU,Key,'DisplayIcon');RegDeleteValue(HKCU,Key,'InstallLocation');RegDeleteValue(HKCU,Key,'EstimatedSize');RegDeleteValue(HKCU,Key,'UninstallString');RegDeleteKeyIfEmpty(HKCU,Key);
 end;
 #include "includes/LegacyMigration.iss"
 var DeliveredHandles:array[0..2] of THandle; Receipts:array[0..2] of String;
@@ -273,23 +268,132 @@ begin if Step=ssPostInstall then begin
  end;end;
 function GetCustomSetupExitCode():Integer;begin if CompletionFailed then Result:=20 else Result:=0;end;
 procedure DeinitializeSetup();begin FinishDeliveredHandles(False);ReleaseHandles();try LegacyRollback();finally ReleaseReservation();FinishDraftDirs(False);end;end;
+#include "includes/RunningHighlight.iss"
+#include "includes/RemovalRegistration.iss"
+
+var InstalledImage: TRunningFileId;
+procedure VerifyRemovalFiles(ForDelete: Boolean);
+var I: Integer; Actual, Registered, Location: String;
+begin
+  if not RegQueryStringValue(HKCU, Key, 'InstallLocation', Location) or
+     not Eq(Location, ExpandConstant('{app}')) then RaiseException('Изменился путь установки Highlight.');
+  for I := 0 to 2 do begin
+    if Handles[I] <> 0 then begin
+      CloseNative(Handles[I]);
+      Handles[I] := 0;
+    end;
+    Actual := Identity(I, ForDelete);
+    if (Actual = '') or not RegQueryStringValue(HKCU, Key, 'Owned' + IntToStr(I), Registered) or
+       not Eq(Registered, Actual) or (ForDelete and not Eq(Receipts[I], Actual)) then
+      RaiseException('Файл занят, изменён или заменён: ' + Owned(I) + '. Проверьте файл и закройте использующую его программу.');
+    if not ForDelete then Receipts[I] := Actual;
+  end;
+  if not ForDelete then InstalledImage := RunningId(Handles[0])
+  else if not SameRunningFile(InstalledImage, RunningId(Handles[0])) then RunningUnknown();
+end;
+
 function InitializeUninstall():Boolean;
-var I:Integer; S,Actual,Location:String;
 begin
- Result:=False;
- if not Configure() or IsAdmin then exit;
- if not UnderRoot(ExpandConstant('{app}')) then exit;
- if not RegQueryStringValue(HKCU,Key,'InstallLocation',Location) or not Eq(Location,ExpandConstant('{app}')) then exit;
- try
- if not PinDir(Location) or not PinDir(GetPrograms('')) then RaiseException('Недопустимая папка.');
- for I:=0 to 2 do begin Actual:=Identity(I,True);if not RegQueryStringValue(HKCU,Key,'Owned'+IntToStr(I),S) or (S='') or not Eq(S,Actual) then RaiseException('Файл занят, изменён или заменён: '+Owned(I)); end;
- Checked:=True; Result:=True;
- except ReleaseHandles();MsgBox(GetExceptionMessage(),mbError,MB_OK);end;
+  Result := False;
+  try
+    if not Configure() or IsAdmin then RaiseException('Запустите удаление без прав администратора.');
+    if not UnderRoot(ExpandConstant('{app}')) or not PinDir(ExpandConstant('{app}')) or
+       not PinDir(GetPrograms('')) then RaiseException('Проверьте папки установки Highlight и меню «Пуск».');
+    VerifyRemovalFiles(False);
+    Result := True;
+  except
+    ReleaseHandles();
+    MsgBox(GetExceptionMessage() + ' Повторите удаление.', mbError, MB_OK);
+  end;
 end;
-procedure CurUninstallStepChanged(Step:TUninstallStep);
-var I:Integer; Yes:Byte;
+
+var UninstallerGuard: THandle;
+
+procedure ReleaseUninstaller();
 begin
- if Step=usUninstall then begin if not Checked then RaiseException('Нет подтверждённого состава.');Yes:=1;for I:=0 to 2 do if DisposeNative(Handles[I],4,Yes,1)=0 then RaiseException('Не удалось удалить '+Owned(I));ReleaseHandles();end;
- if Step=usPostUninstall then RemoveRegistration();
+  if UninstallerGuard <> 0 then CloseNative(UninstallerGuard);
+  UninstallerGuard := 0;
 end;
-procedure DeinitializeUninstall();begin ReleaseHandles();end;
+
+procedure GuardUninstaller();
+var H: THandle; F: TFileInfo;
+begin
+  { Inno's first phase still runs from this file. Reserve DELETE without
+    marking it for deletion. Only Inno itself deletes it after that phase exits. }
+  H := OpenFileNative(ExpandConstant('{uninstallexe}'), $10080, 4, 0, 3, $00200000, 0);
+  if H = THandle(-1) then
+    RaiseException('Деинсталлятор Highlight занят или недоступен. Закройте программу, которая удерживает файл.');
+  UninstallerGuard := H;
+  if (InfoNative(H, F) = 0) or ((F.Attr and $411) <> 0) then
+    RaiseException('Проверьте доступ к файлу деинсталлятора Highlight.');
+end;
+
+procedure PrepareConfirmedRemoval();
+begin
+  GuardUninstaller();
+  try
+    ScanRunning(False);
+    RequestRunning(0);
+    RequestRunning(1);
+    WaitRunning();
+  finally
+    ReleaseRunning();
+  end;
+  VerifyRemovalFiles(True);
+  Checked := True;
+end;
+
+procedure DeleteVerifiedFiles();
+var I, Marked: Integer; Yes, No: Byte; Tx: THandle; Failure: String;
+begin
+  if not Checked then RaiseException('Нет подтверждённого состава установки.');
+  ScanRunning(True);
+  Yes := 1;
+  No := 0;
+  Marked := 0;
+  Tx := StartRemovalTx(0, 0, 0, 0, 0, 0, 0);
+  if Tx = THandle(-1) then RegistrationFailure();
+  try
+    StageRegistrationRemoval(Tx);
+    { Keep dispositions reversible until the registry commit succeeds. }
+    try
+      for I := 0 to 2 do begin
+        if DisposeNative(Handles[I], 4, Yes, 1) = 0 then
+          RaiseException('Не удалось удалить ' + Owned(I) + '. Проверьте, не занят ли файл.');
+        Marked := Marked + 1;
+      end;
+      if CommitRemovalTx(Tx) = 0 then RegistrationFailure();
+    except
+      Failure := GetExceptionMessage();
+      for I := 0 to Marked - 1 do
+        if DisposeNative(Handles[I], 4, No, 1) = 0 then
+          Failure := Failure + ' Не удалось отменить удаление: ' + Owned(I) + '.';
+      RaiseException(Failure);
+    end;
+  finally
+    { Closing the last uncommitted KTM handle rolls the registration back. }
+    CloseNative(Tx);
+  end;
+  ReleaseHandles();
+end;
+
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+var Failure: String;
+begin
+  try
+    if Step = usAppMutexCheck then PrepareConfirmedRemoval();
+    if Step = usUninstall then DeleteVerifiedFiles();
+    if Step = usPostUninstall then ReleaseUninstaller();
+  except
+    Failure := GetExceptionMessage();
+    ReleaseUninstaller();
+    ReleaseHandles();
+    MsgBox(Failure + ' Повторите удаление.', mbError, MB_OK);
+    Abort();
+  end;
+end;
+procedure DeinitializeUninstall();
+begin
+  ReleaseUninstaller();
+  ReleaseHandles();
+end;

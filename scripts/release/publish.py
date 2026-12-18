@@ -115,7 +115,7 @@ def preview_tag(branch):
     return stem
 
 
-def remove_old(api, number, keep, guard, branch_tag):
+def remove_old(api, number, keep, guard, branch_tag, retire=None):
     legacy = re.compile(rf'pr-{number}-v{VERSION.pattern}')
     for item in api.releases():
         tag = item['tag_name']
@@ -128,20 +128,25 @@ def remove_old(api, number, keep, guard, branch_tag):
         ref = next((r for r in refs if r['ref'] == 'refs/tags/' + tag), None)
         require(SHA.fullmatch(item['target_commitish']) and (not ref or (ref['object']['type'] == 'commit' and
                 ref['object']['sha'] == item['target_commitish'])), 'Tag ownership changed')
+        require(guard(), 'PR state changed during cleanup')
+        if retire:
+            retire(item, guard)
         if ref:
             api.api('git/refs/tags/' + tag, 'DELETE')
         api.api('releases/' + str(item['id']), 'DELETE')
 
 
-def publish(api, tag, commit, note, prerelease, files, guard, preview_number=None):
+def publish(api, tag, commit, note, prerelease, files, guard, preview_number=None, retire=None):
     wanted = {n: 'sha256:' + digest(b) for n, b in files.items()}
     previous = next((r for r in api.releases() if r['tag_name'] == tag), None)
     ref = next((r for r in api.api('git/matching-refs/tags/' + tag) if r['ref'] == 'refs/tags/' + tag), None)
-    if previous and preview_number and previous['target_commitish'] != commit:
+    if previous and preview_number and (previous['target_commitish'] != commit or previous['body'] != note):
         require(previous['prerelease'] and owned_preview(previous['body'], preview_number) and
                 SHA.fullmatch(previous['target_commitish']) and (not ref or (ref['object']['type'] == 'commit' and
                 ref['object']['sha'] == previous['target_commitish'])), 'Preview ownership changed')
         require(guard(), 'Superseded before replacing preview')
+        if retire:
+            retire(previous, guard)
         if ref:
             api.api('git/refs/tags/' + tag, 'DELETE')
         api.api(f"releases/{previous['id']}", 'DELETE')
@@ -178,11 +183,13 @@ def cargo_version(sha):
     return value
 
 
-def load_candidate(api, run, expected_digest=None):
+def load_candidate(api, run, expected_digest=None, expected_id=None):
     name = f"candidate-{int(run['run_attempt'])}"
     rows = api.api(f"actions/runs/{int(run['id'])}/artifacts?name={name}")['artifacts']
     require(len(rows) == 1 and not rows[0]['expired'], 'Missing unique build candidate')
     artifact = rows[0]
+    if expected_id is not None:
+        require(artifact['id'] == expected_id and artifact['name'] == name, 'Archive identity changed')
     if expected_digest is not None:
         require(expected_digest and artifact['digest'] == expected_digest, 'Not the tested installer archive')
     record, files = candidate_files(api.raw(f"actions/artifacts/{int(artifact['id'])}/zip"),
@@ -190,13 +197,20 @@ def load_candidate(api, run, expected_digest=None):
     return record, files, artifact['digest']
 
 
-def prepare_installer(repo, run_id, commit):
+def prepare_installer(repo, run_id, commit, *, attempt_env=None):
     api = GitHub(repo)
     run = api.api(f'actions/runs/{int(run_id)}')
-    require(run['path'] == '.github/workflows/windows-exe.yml' and run['conclusion'] == 'success'
+    require(run['path'] == '.github/workflows/windows-exe.yml' and (attempt_env is not None or run['conclusion'] == 'success')
             and run['event'] in ('pull_request', 'push') and run['head_repository']['full_name'] == repo
             and SHA.fullmatch(commit) and run['head_sha'] == commit, 'Unexpected installer build')
-    record, files, archive_digest = load_candidate(api, run)
+    if attempt_env is not None:
+        require(attempt_env['GITHUB_RUN_ID'] == str(run_id) and run['event'] == 'pull_request' and
+                run['status'] == 'in_progress' and run['run_attempt'] == int(attempt_env['GITHUB_RUN_ATTEMPT']),
+                'Unexpected installer attempt')
+        record, files, archive_digest = load_candidate(api, run, 'sha256:' + attempt_env['ARCHIVE_HASH'],
+                                                       int(attempt_env['ARCHIVE_ID']))
+    else:
+        record, files, archive_digest = load_candidate(api, run)
     # Never extract arbitrary ZIP paths or run scripts from the artifact.
     package = ROOT / FILES[1]
     package.parent.mkdir(parents=True, exist_ok=True)
@@ -208,66 +222,58 @@ def prepare_installer(repo, run_id, commit):
         print('setup=' + record['hashes'][FILES[1]], file=output)
 
 
-def reconcile(event, repo, tested_digest=''):
-    api = GitHub(repo)
-    if 'workflow_run' not in event:
-        n = int(event['number'])
-        def cleanup():
-            pr = api.api(f'pulls/{n}')
-            return eligible(pr, repo) and (pr['state'] == 'closed' or pr['base']['ref'] != 'main')
-        if cleanup():
-            remove_old(api, n, None, cleanup, preview_tag(event['pull_request']['head']['ref']))
+def candidate_summary(event, env, output):
+    pr = event['pull_request']
+    require(event['action'] in ('opened', 'reopened', 'synchronize', 'edited') and
+            pr['base']['ref'] == 'main', 'Not a PR candidate event')
+    print(f"PR #{event['number']} · HEAD `{pr['head']['sha']}` · run {env['GITHUB_RUN_ID']} · "
+          f"попытка {env['GITHUB_RUN_ATTEMPT']}\n", file=output)
+    print(f"Проверки: {env['CHECK']}; упаковка: {env['PACKAGE']}; установка: {env['INSTALLER']}.\n", file=output)
+    if env['ARCHIVE_URL']:
+        print(f"[Архив {env['ARCHIVE_ID']}]({env['ARCHIVE_URL']}) · SHA-256 `{env['ARCHIVE_HASH']}`\n", file=output)
+    if not eligible(pr, env['GITHUB_REPOSITORY']):
+        print('Выдача недоступна: нужна внутренняя ветка feature/ или bugfix/.', file=output)
         return
-    run = event['workflow_run']
+    if not all(env[k] for k in ('ARCHIVE_URL', 'ARCHIVE_ID', 'ARCHIVE_HASH')) or not all(
+            env[k] == 'success' for k in ('CHECK', 'PACKAGE', 'INSTALLER')):
+        print('Кандидат не подтверждён. Проверьте пропущенные и упавшие шаги, повторите весь запуск.', file=output)
+        raise ValueError('Incomplete PR qualification')
+    print('Это не выпуск. Нужна независимая сверка владельцем. Ссылка появится в «Highlight / Предрелиз».', file=output)
+
+
+def reconcile(event, repo, tested_digest=''):
+    # Only the owner entry point can change a PR release, including cleanup.
+    run = event.get('workflow_run', {})
+    if run.get('event') != 'push' or run.get('head_branch') != 'main':
+        return
+    api = GitHub(repo)
     require(run['path'] == '.github/workflows/windows-exe.yml' and run['conclusion'] == 'success', 'Unexpected producer')
     if run['head_repository']['full_name'] != repo:
         return
     commit = run['head_sha']
     require(SHA.fullmatch(commit), 'Unexpected verified commit')
-    n = None
-    if run['event'] == 'pull_request':
-        prs = run['pull_requests']
-        if len(prs) != 1:
-            return
-        n = int(prs[0]['number'])
-        def guard():
-            return current(api.api(f'pulls/{n}'), repo, commit)
-    elif run['event'] == 'push' and run['head_branch'] == 'main':
-        def guard():
-            tip = api.api('git/ref/heads/main')['object']['sha']
-            if tip == commit:
-                return True
-            # A subsequent docs-only push must not lose the pending version release.
-            require(SHA.fullmatch(tip), 'Invalid main tip')
-            fetch('refs/heads/main')
-            return (cargo_version(tip) == cargo_version(commit) and
-                    git('merge-base', tip, commit).decode().strip() == commit)
-    else:
-        return
+
+    def guard():
+        tip = api.api('git/ref/heads/main')['object']['sha']
+        if tip == commit:
+            return True
+        # A subsequent docs-only push must not lose the pending version release.
+        require(SHA.fullmatch(tip), 'Invalid main tip')
+        fetch('refs/heads/main')
+        return (cargo_version(tip) == cargo_version(commit) and
+                git('merge-base', tip, commit).decode().strip() == commit)
+
     if not guard():
         return
-    if n:
-        # Checkout is main only. Fetch objects via a fixed numeric PR ref, never execute them.
-        fetch(f'refs/pull/{n}/head')
-        require(not git('diff', '--name-only', 'HEAD', commit, '--', '.github/workflows/windows-exe.yml',
-                        '.github/workflows/installer.yml', 'scripts/release/test-installer.ps1',
-                        'packaging/build.ps1', 'tests/check_removal_routes.ps1', 'tests/probe_start_link.py',
-                        'tests/probe_uninstall_ui.py', 'tests/check_windows_lifecycle.py', 'tests/probe_acceptance_windows.py',
-                        'scripts/release/publish.py'), 'Qualification inputs differ from trusted main')
     version = cargo_version(commit)
     require(tested_digest, 'Missing installer verification')
     record, files, _ = load_candidate(api, run, tested_digest)
-    if not n:
-        before = record['before']
-        require(before != '0' * 40, 'No previous main version to compare')
-        if cargo_version(before) == version:
-            return
-    tag = preview_tag(run['head_branch']) if n else 'v' + version
+    before = record['before']
+    require(before != '0' * 40, 'No previous main version to compare')
+    if cargo_version(before) == version:
+        return
     notes = release_notes(git('show', commit + ':' + NOTES).decode('utf-8'))
-    body = f'Highlight preview for PR #{n}\n\n{notes}' if n else notes
-    publish(api, tag, commit, body, bool(n) or '-' in version, files, guard, n)
-    if n:
-        remove_old(api, n, tag, guard, tag)
+    publish(api, 'v' + version, commit, notes, '-' in version, files, guard)
 
 
 if __name__ == '__main__':
@@ -276,9 +282,13 @@ if __name__ == '__main__':
     elif sys.argv[1:] == ['manifest']:
         manifest()
     elif sys.argv[1:] == ['prepare-installer']:
-        prepare_installer(os.environ['GITHUB_REPOSITORY'], os.environ['BUILD_RUN_ID'], os.environ['BUILD_SHA'])
+        prepare_installer(os.environ['GITHUB_REPOSITORY'], os.environ['BUILD_RUN_ID'], os.environ['BUILD_SHA'],
+                          attempt_env=os.environ if os.getenv('GITHUB_EVENT_NAME') == 'pull_request' else None)
+    elif sys.argv[1:] == ['candidate']:
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as output:
+            candidate_summary(json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes()), os.environ, output)
     elif sys.argv[1:] == ['reconcile']:
         reconcile(json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text()), os.environ['GITHUB_REPOSITORY'],
                   os.getenv('TESTED_DIGEST', ''))
     else:
-        sys.exit('usage: publish.py check-notes|manifest|prepare-installer|reconcile')
+        sys.exit('usage: publish.py check-notes|manifest|prepare-installer|candidate|reconcile')

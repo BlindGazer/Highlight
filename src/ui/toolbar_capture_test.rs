@@ -159,7 +159,7 @@ fn compare_icons(w: i32, h: i32, scale: f32, pixel: impl Fn(u32, u32) -> u32) {
     static REFERENCE: OnceLock<Vec<u8>> = OnceLock::new();
     let masks=REFERENCE.get_or_init(|| {
         let cmd=r#"$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Drawing; $b=[Drawing.Bitmap]::new($env:HIGHLIGHT_ICON_REFERENCE); try { foreach($cx in 612,652,692,732,781,821,861,901,950){for($y=784;$y -lt 808;$y++){for($x=$cx-12;$x -lt $cx+12;$x++){ $p=$b.GetPixel($x,$y); if([Math]::Max([int]$p.R,[Math]::Max([int]$p.G,[int]$p.B)) -gt 125){[Console]::Write('1')}else{[Console]::Write('0')} }}} }finally{$b.Dispose()}"#;
-        let output=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",cmd]).env("HIGHLIGHT_ICON_REFERENCE",concat!(env!("CARGO_MANIFEST_DIR"),"/docs/design/comparison.png")).output().unwrap();assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));assert_eq!(output.stdout.len(),9*576);output.stdout
+        let output=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",cmd]).env("HIGHLIGHT_ICON_REFERENCE",concat!(env!("CARGO_MANIFEST_DIR"),"/docs/design/sheets/base/comparison.png")).output().unwrap();assert!(output.status.success(),"{}",String::from_utf8_lossy(&output.stderr));assert_eq!(output.stdout.len(),9*576);output.stdout
     });
     for (i, offset) in [-169, -129, -89, -49, 0, 40, 80, 120, 169]
         .into_iter()

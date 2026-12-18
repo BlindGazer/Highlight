@@ -1,4 +1,6 @@
 //! Memory-only observation of real controls on an owned release process.
+#[path = "release_probe.rs"]
+mod release_probe;
 #[path = "toolbar_pixels_test.rs"]
 mod toolbar;
 #[path = "dimming_endpoints_test.rs"]
@@ -20,11 +22,6 @@ use windows::{core::{Interface, factory}, Graphics::{Capture::*, DirectX::{Direc
     System::{Com::*, WinRT::{Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess}, Graphics::Capture::IGraphicsCaptureItemInterop}},
     UI::Accessibility::*,
 }};
-
-#[link(name = "dwmapi")]
-unsafe extern "system" {
-    fn DwmGetWindowAttribute(hwnd: HWND, attribute: u32, value: *mut RECT, size: u32) -> i32;
-}
 
 fn need(ok: bool, reason: &str) -> io::Result<()> {
     ok.then_some(()).ok_or_else(|| io::Error::other(reason))
@@ -122,7 +119,7 @@ fn geometry(hwnd: HWND, pid: u32, el: &IUIAutomationElement) -> io::Result<Geome
     need(unsafe { GetWindowDisplayAffinity(hwnd, &mut affinity) } != 0 && affinity == WDA_NONE,
         "Settings normal capture affinity did not verify")?;
     let mut r = RECT::default();
-    need(unsafe { DwmGetWindowAttribute(hwnd, 9, &mut r, std::mem::size_of::<RECT>() as u32) } == 0,
+    need(window_cloak::frame_bounds(hwnd, &mut r),
         "cannot locate WGC content in screen coordinates")?;
     let row = unsafe { el.CurrentBoundingRectangle() }.map_err(other)?;
     let dpi = unsafe { GetDpiForWindow(hwnd) };
@@ -257,7 +254,7 @@ fn geometry_only(hwnd: HWND, pid: u32, uia: &IUIAutomation, checkbox: &IUIAutoma
         let mut start = POINT { x: client.left, y: client.top };
         let mut end = POINT { x: client.right, y: client.bottom };
         need(unsafe { ClientToScreen(hwnd, &mut start) != 0 && ClientToScreen(hwnd, &mut end) != 0 }, "ClientToScreen failed")?;
-        need(unsafe { DwmGetWindowAttribute(hwnd, 9, &mut window, std::mem::size_of::<RECT>() as u32) } == 0,
+        need(window_cloak::frame_bounds(hwnd, &mut window),
             "DwmGetWindowAttribute failed")?;
         let check = unsafe { checkbox.CurrentBoundingRectangle() }.map_err(|e| io::Error::other(format!("capture-toggle bounds: {e}")))?;
         let choose = unsafe { folder.CurrentBoundingRectangle() }.map_err(|e| io::Error::other(format!("change-folder bounds: {e}")))?;
@@ -287,7 +284,7 @@ fn geometry_only(hwnd: HWND, pid: u32, uia: &IUIAutomation, checkbox: &IUIAutoma
 
 fn probe(pid: u32, host: HWND, exe: &Path) -> io::Result<()> {
     // No pre-existing instance, no markup activation, no folder, and only this window via WGC.
-    need(!exe.parent().unwrap().join("settings").exists(), "settings directory must not exist")?;
+    release_probe::clean(exe)?;
     need(windows_of(pid).into_iter().all(|h| unsafe { IsWindowVisible(h) == 0 }), "unexpected window at startup")?;
     need(owned(host, pid) && unsafe { PostMessageW(host, tray::CALLBACK, 0, 0x10203) } != 0, "open owned Settings")?;
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.map_err(other)?;
@@ -464,8 +461,8 @@ fn pixel_comparison(hwnd: HWND, pid: u32, el: IUIAutomationElement, toggle: IUIA
 #[test]
 #[ignore = "WGC of one owned clean release Settings HWND; requires an idle desktop"]
 fn release_settings_checkmark_in_memory() {
-    let exe = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/target/release/build/highlight/b9153a70b33fe78f/out/highlight.exe"));
-    assert!(!exe.parent().unwrap().join("settings").exists());
+    let release = release_probe::current().expect("require a clean matching release");
+    let exe = release.exe.as_path();
     // Detect a pre-existing instance without sending any window messages.
     let mut present = false;
     unsafe extern "system" fn existing(h: HWND, arg: LPARAM) -> i32 {
@@ -475,13 +472,14 @@ fn release_settings_checkmark_in_memory() {
         }
         1
     }
-    unsafe { EnumWindows(Some(existing), (&mut present as *mut bool) as LPARAM); }
-    assert!(!present, "existing Highlight instance");
+    let scanned = unsafe { EnumWindows(Some(existing), (&mut present as *mut bool) as LPARAM) };
+    assert!(scanned != 0 && !present, "existing Highlight instance or enumeration failure");
+    release_probe::clean(exe).unwrap();
     let mut app = std::process::Command::new(exe).current_dir(exe.parent().unwrap()).spawn().expect("launch clean release");
     let result = wait("no registered tray icon for the owned host", || Ok(registered_host(app.id())))
         .and_then(|h| probe(app.id(), h, exe));
     let closed = close(&mut app);
-    assert!(!exe.parent().unwrap().join("settings").exists());
+    release_probe::clean(exe).unwrap();
     closed.unwrap();
     result.unwrap();
 }

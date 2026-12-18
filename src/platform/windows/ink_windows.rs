@@ -271,7 +271,14 @@ fn place_toolbar_client(hwnd: HWND, origin: POINT, width: i32, height: i32) -> i
     reveal_positioned(hwnd, false)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_PASSIVE_POPUPS: Cell<bool> = const { Cell::new(false) };
+}
+
 fn reveal_positioned(hwnd: HWND, activate: bool) -> io::Result<()> {
+    #[cfg(test)]
+    let activate = activate && !TEST_PASSIVE_POPUPS.get();
     let affinity = STATE.with_borrow(|state| state.capture_privacy.markup_controls_affinity());
     // SAFETY: The positioned HWND is hidden and belongs to this thread.
     unsafe {
@@ -595,6 +602,28 @@ fn dimming_stationary_release_survives_a_client_move_and_resize() {
             previous = value;
         }
         assert_eq!(*saved, Some(previous));
+    }
+}
+
+#[test]
+fn side_palette_preserves_dimming_below_the_same_toolbar() {
+    use crate::ui::{ink_menu::{PALETTE_WIDTH, PALETTE_HEIGHT}, toolbar_options::{DIMMING_WIDTH, DIMMING_HEIGHT}};
+    for (dpi, width, heights) in [(96, 636, 145..148), (216, 1431, 328..334)] {
+        let px = |n| panel::scale(n, dpi);
+        for height in heights {
+            let work = RECT { left: -width, top: -20, right: 0, bottom: height - 20 };
+            let row = super::toolbar_rect(work, dpi).unwrap();
+            assert_eq!((row.left - work.left, row.top - work.top), (px(12), px(6)));
+            let button = |x| RECT { left: row.left + px(x), right: row.left + px(x + 36), ..row };
+            let (palette, _) = menu_card_rect(button(208), row, work, dpi,
+                (px(PALETTE_WIDTH), px(PALETTE_HEIGHT)), MenuPlacement::Palette).unwrap();
+            assert_eq!((palette.left - row.right, palette.right - palette.left, palette.bottom - palette.top),
+                (px(8), px(202), px(89)));
+            assert!(palette.right <= work.right - px(4) && palette.top >= work.top + px(1) && palette.bottom <= work.bottom - px(1));
+            let dim = dimming_card_rect(button(288), row, work, px(DIMMING_WIDTH), px(DIMMING_HEIGHT), dpi).unwrap();
+            assert_eq!((dim.top - row.bottom, dim.right - dim.left, dim.bottom - dim.top), (px(6), px(250), px(86)));
+            assert!(dim.bottom <= work.bottom - px(1));
+        }
     }
 }
 
@@ -1014,7 +1043,7 @@ fn queue(generation: usize, choice: Choice) {
     }
 }
 
-fn close_popup(cx: &mut AsyncApp) -> bool {
+pub(super) fn close_popup(cx: &mut AsyncApp) -> bool {
     clear_fade(cx);
     dismiss_popup(cx, false)
 }
@@ -1201,6 +1230,10 @@ pub(super) fn buttons_handle() -> Option<WindowHandle<Toolbar>> {
 
 pub(super) fn buttons_hwnd() -> HWND {
     BUTTONS.get().map_or(std::ptr::null_mut(), |(_, hwnd)| hwnd)
+}
+
+pub(super) fn history_control(hwnd: HWND) -> bool {
+    !hwnd.is_null() && (hwnd == buttons_hwnd() || hwnd == AUTOMATION_HWND.get() || super::toolbar_options::owns(hwnd))
 }
 
 fn make_passive(hwnd: HWND) -> io::Result<()> {
@@ -2085,7 +2118,7 @@ fn foreground_without_keyboard_focus_still_needs_markup_hint() {
 
 pub(super) fn show_focus_hint(cx: &mut AsyncApp, session: isize) -> gpui::Result<()> {
     let current = || {
-        let (active, canvas) = STATE.with_borrow(|s| (s.active && !s.camera_notice, s.input));
+        let (active, canvas) = STATE.with_borrow(|s| (s.active && !s.screenshot_busy, s.input));
         // SAFETY: Both calls query window identity; GetFocus is local to this GUI thread.
         let (foreground, focused) = unsafe { (GetForegroundWindow(), super::GetFocus()) };
         SESSION.get() == session && active && !markup_owns_keyboard(foreground, focused, canvas, buttons_hwnd())
@@ -2177,15 +2210,38 @@ fn show_picker_hint(cx: &mut AsyncApp, input: HWND, session: isize) -> gpui::Res
     Ok(())
 }
 
+pub(super) const WM_MOUSELEAVE: u32 = 0x02a3;
+
+fn dismiss_hint_on_message(message: u32, w: usize) {
+    // A queued leave ends pointer tracking, not the current keyboard focus.
+    let pointer_left = message == WM_MOUSELEAVE
+        && matches!(HINT_TARGET.get(), Some((_, InputSource::Mouse)));
+    if pointer_left || matches!(message, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_NCDESTROY)
+        || (message == WM_SHOWWINDOW && w == 0)
+    {
+        clear_hover_hint();
+    }
+}
+
+#[test]
+fn toolbar_hint_leave_only_ends_pointer_tracking() {
+    let button = Button::Shape;
+    let mouse = begin_hover(button, InputSource::Mouse);
+    dismiss_hint_on_message(WM_MOUSELEAVE, 0);
+    assert!(!hover_current(button, mouse));
+    for (message, w) in [(WM_LBUTTONDOWN, 1), (WM_RBUTTONDOWN, 2), (WM_SHOWWINDOW, 0), (WM_NCDESTROY, 0)] {
+        let keyboard = begin_hover(button, InputSource::Keyboard);
+        dismiss_hint_on_message(WM_MOUSELEAVE, 0);
+        assert!(hover_current(button, keyboard), "pointer leave cancelled keyboard focus hint");
+        dismiss_hint_on_message(message, w);
+        assert!(!hover_current(button, keyboard));
+    }
+}
+
 unsafe extern "system" fn buttons_lifecycle(hwnd: HWND, message: u32, w: usize, l: isize, id: usize, _: usize) -> isize {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
-    const WM_MOUSELEAVE: u32 = 0x02a3;
     if buttons_hwnd() == hwnd {
-        if matches!(message, WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_NCDESTROY)
-            || (message == WM_SHOWWINDOW && w == 0)
-        {
-            clear_hover_hint();
-        }
+        dismiss_hint_on_message(message, w);
     } else if matches!(message, WM_MOUSEFIRST..=WM_MOUSELAST | WM_KEYFIRST..=WM_KEYLAST | WM_MOUSELEAVE) {
         // GPUI may still be waiting to destroy the hidden window. Do not let
         // its native input handlers acquire/release capture or process a click.
@@ -2222,7 +2278,7 @@ pub(super) fn buttons_focus_changed(hwnd: HWND, session: isize) {
 fn button_target(hwnd: HWND, session: isize, command: Button) -> bool {
     !hwnd.is_null() && buttons_hwnd() == hwnd && toolbar_anchor(hwnd, command).is_ok()
         && SESSION.get() == session && POPUP.get().is_none() && !settings_window::picker_open()
-        && STATE.with_borrow(|s| s.active && !s.camera_notice && !s.picking && s.color_dialog.is_null())
+        && STATE.with_borrow(|s| s.active && !s.screenshot_busy && !s.picking && s.color_dialog.is_null())
         && unsafe { IsWindowVisible(hwnd) != 0 && windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd) != 0 }
 }
 
@@ -2312,7 +2368,7 @@ pub(super) fn markup_has_foreground(notice: Option<HWND>) -> bool {
 pub(super) fn restore_ink_focus(session: isize, anchor: Button, notice: Option<HWND>) {
     if markup_has_foreground(notice) && session == SESSION.get()
         && POPUP.get().is_none()
-        && STATE.with_borrow(|s| s.active && !s.picking && !s.camera_notice && s.color_dialog.is_null())
+        && STATE.with_borrow(|s| s.active && !s.picking && !s.screenshot_busy && s.color_dialog.is_null())
         && !settings_window::picker_open()
     {
         focus_toolbar(anchor);
@@ -2351,7 +2407,7 @@ pub(super) fn button(code: usize, session: isize) {
     };
     let (active, input, ink, shape) =
         STATE.with_borrow(|s| (s.active, s.input, s.ink_selection, s.style.shape));
-    if !active || STATE.with_borrow(|s| s.camera_notice || !s.color_dialog.is_null() || s.picking)
+    if !active || STATE.with_borrow(|s| s.screenshot_busy || !s.color_dialog.is_null() || s.picking)
         || settings_window::picker_open()
     {
         return;
@@ -2493,6 +2549,21 @@ fn run_choice(cx: &mut AsyncApp, generation: usize, session: isize, action: Choi
     {
         return;
     }
+    if action == Choice::Overflow(Button::Camera) && !lost_foreground {
+        // This menu is part of a diagnostic screenshot. Capture before hiding
+        // it, then remove it synchronously so it cannot cover the save dialog.
+        super::save_screenshot(|| {
+            if session != SESSION.get() || !POPUP.get().is_some_and(|(_, id, _)| id == generation) {
+                return Ok(false);
+            }
+            if !dismiss_popup(cx, false) {
+                return Err(io::Error::other("Не удалось закрыть меню разметки"));
+            }
+            Ok(session == SESSION.get() && GENERATION.get() == generation)
+        });
+        refresh_toolbar();
+        return;
+    }
     let parent = handle.update(cx, |view, _, _| view.overflow_parent).ok().flatten();
     let fade = super::tray_window::animations_enabled();
     if !dismiss_popup(cx, fade) {
@@ -2528,10 +2599,10 @@ fn run_choice(cx: &mut AsyncApp, generation: usize, session: isize, action: Choi
             }
             return;
         }
-        Choice::Overflow(button @ (Button::Pen | Button::Marker | Button::Rectangle | Button::Ellipse | Button::Camera)) => {
+        Choice::Overflow(button @ (Button::Pen | Button::Marker | Button::Rectangle | Button::Ellipse)) => {
             super::toolbar_action(Action::Activate(button));
             refresh_toolbar();
-            if button != Button::Camera && session == SESSION.get() {
+            if session == SESSION.get() {
                 focus_toolbar(button);
             }
             return;

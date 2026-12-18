@@ -1,7 +1,6 @@
 pub(crate) mod automation_geometry;
 pub(crate) mod contrast;
 pub(crate) mod draft_error;
-pub(crate) mod ink_buttons;
 pub(crate) mod ink_menu;
 pub(crate) mod picker_hint;
 pub(crate) mod startup_notice;
@@ -29,6 +28,10 @@ const ICONS: &[(&str, &[u8])] = &[
     ),
     fluent!("pen"), fluent!("highlight"), fluent!("rectangle_landscape"), fluent!("circle"),
     fluent!("line_thickness"), fluent!("brightness_high"), fluent!("camera"),
+    (
+        "dim-slash.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect y="11" width="24" height="2" rx="1" transform="rotate(45 12 12)"/></svg>"#,
+    ),
     (
         "fill-hatch.svg",
         br#"<svg xmlns="http://www.w3.org/2000/svg" width="15" height="11" viewBox="0 0 15 11"><path d="M-11 11 0 0 M-5.343 11 5.657 0 M0.314 11 11.314 0 M5.971 11 16.971 0 M11.628 11 22.628 0" stroke="black" fill="none"/></svg>"#,

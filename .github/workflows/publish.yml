@@ -3,8 +3,6 @@ on:
   workflow_run:
     workflows: [Build Windows EXE]
     types: [completed]
-  pull_request_target:
-    types: [closed, edited]
 permissions: {}
 
 jobs:
@@ -12,9 +10,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
-      ((github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main') ||
-      (github.event.workflow_run.event == 'pull_request' &&
-      (startsWith(github.event.workflow_run.head_branch, 'feature/') || startsWith(github.event.workflow_run.head_branch, 'bugfix/'))))
+      github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main'
     permissions:
       actions: read
       contents: read
@@ -25,12 +21,7 @@ jobs:
 
   publish:
     needs: installer
-    # PR cleanup has no build and must still run when the installer job is skipped.
-    if: >-
-      (cancelled() == false) && ((github.event_name == 'workflow_run' && needs.installer.result == 'success' &&
-      needs.installer.outputs.archive != '') ||
-      (github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository &&
-      (github.event.action == 'closed' || github.event.changes.base.ref.from == 'main')))
+    if: needs.installer.result == 'success' && needs.installer.outputs.archive != ''
     runs-on: ubuntu-latest
     concurrency:
       group: highlight-release-writers
@@ -38,7 +29,6 @@ jobs:
     permissions:
       actions: read
       contents: write
-      pull-requests: read
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:

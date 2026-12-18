@@ -126,11 +126,28 @@ pub(super) fn create() -> gpui::Result<HWND> {
         },
         move |w, cx| {
             w.on_window_should_close(cx, |_, _| false);
-            cx.new(|cx| MarkupCanvas::new(move |event| {
-                if ink_windows::session() == session {
-                    action(event);
-                }
-            }, w, cx))
+            cx.new(|cx| {
+                // A toolbar or popup is a separate GPUI window. Route history even
+                // when its background has focus and no button receives key events.
+                let keys = cx.intercept_keystrokes(move |event, window, app| {
+                    let Some(command) = crate::ui::canvas::history_action(&event.keystroke) else { return };
+                    if session != ink_windows::session() || !settings_window::hwnd(window).is_some_and(ink_windows::history_control)
+                        || settings_window::picker_open() || !VIEW.get().is_some_and(|(_, h)| active(h))
+                        || STATE.with_borrow(|s| s.picking)
+                    {
+                        return;
+                    }
+                    action(command);
+                    window.prevent_default();
+                    app.stop_propagation();
+                });
+                cx.on_release(move |_, _| drop(keys)).detach();
+                MarkupCanvas::new(move |event| {
+                    if ink_windows::session() == session {
+                        action(event);
+                    }
+                }, w, cx)
+            })
         },
     )?;
     let hwnd = view
@@ -153,7 +170,7 @@ fn active(h: HWND) -> bool {
     STATE.with_borrow(|s| {
         s.active
             && s.input == h
-            && !s.camera_notice
+            && !s.screenshot_busy
             && s.color_dialog.is_null()
     })
 }

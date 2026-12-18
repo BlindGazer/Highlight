@@ -1,7 +1,6 @@
 //! Focus and gutter raster checks for two states of the same owned compact palette.
 use super::*;
 use crate::ui::{ink_menu::{Choice, FocusPaint, Menu}, toolbar::Button as Item};
-use gpui::AppContext;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL;
 use more::{key, until};
 

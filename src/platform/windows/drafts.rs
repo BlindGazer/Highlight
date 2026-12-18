@@ -1,5 +1,5 @@
 //! Private per-user receipts name a draft and attest its NTFS object ID.
-//! Never infer ownership from a BMP name, contents, or reusable file index.
+//! Never infer ownership from an image name, contents, or reusable file index.
 use std::{
     ffi::c_void,
     fs::{self, File, OpenOptions},
@@ -219,6 +219,8 @@ fn new_file(path: &Path) -> io::Result<File> {
         .custom_flags(NO_FOLLOW)
         .open(path)
 }
+// Legacy fixtures only. The application never rewrites old BMP originals.
+#[cfg(test)]
 pub(super) fn bmp(f: &mut impl Write, width: u32, height: u32, pixels: &[u32]) -> io::Result<()> {
     let size = width
         .checked_mul(height)
@@ -269,7 +271,14 @@ pub(super) fn pin_destination(
     folder: &Path,
 ) -> io::Result<(Vec<File>, Vec<File>)> {
     let state = pin(state_dir, true)?;
-    let dir = pin(folder, false)?;
+    // Only the selected path is user input. An invalid settings directory or
+    // settings file cannot be fixed by choosing a different draft folder.
+    let dir = pin(folder, false).map_err(|error| match error.kind() {
+        io::ErrorKind::InvalidData | io::ErrorKind::NotADirectory => {
+            io::Error::new(io::ErrorKind::InvalidInput, error)
+        }
+        _ => error,
+    })?;
     let id = object_id(state.last().unwrap(), true)?;
     if dir.iter().any(|h| object_id(h, false).ok() == Some(id)) {
         return Err(io::Error::new(
@@ -296,17 +305,17 @@ fn save_with_receipt(
         .as_nanos();
     for sequence in 0..1024u32 {
         let stem = format!("Highlight-{stamp:032x}-{sequence:08x}");
-        let path = folder.join(format!("{stem}.bmp"));
+        let path = folder.join(format!("{stem}.png"));
         let mut file = match new_file(&path) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             r => r?,
         };
         let result = (|| {
             let id = identity(&file, true)?;
-            bmp(&mut file, width, height, pixels)?;
+            super::png_frame::encode(&mut file, width, height, pixels)?;
             file.sync_all()?;
             let signature = digest(&file)?;
-            let mut receipt = new_file(&state_dir.join(format!("{stem}.receipt")))?;
+            let mut receipt = new_file(&state_dir.join(format!("{stem}.png.receipt")))?;
             let record = format!("{}{id}{signature}", hex(&folder_id));
             if let Err(e) =
                 write_receipt(&mut receipt, record.as_bytes()).and_then(|_| receipt.sync_all())
@@ -338,18 +347,43 @@ pub(super) struct GalleryEntry {
     pub(super) thumbnail_bmp: Vec<u8>,
 }
 
-// save() writes top-down, uncompressed BGRX. Sample only the required pixels;
-// neither a source-sized bitmap nor a source-sized scanline is allocated.
-pub(super) fn thumbnail(
+pub(super) const GALLERY_BITMAP_BUDGET: usize = 128 * 1024 * 1024;
+
+// Read only registered originals. Both paths feed the same box filter; PNG
+// decoding holds rows, not an extra full-resolution bitmap per tile.
+fn thumbnail(
     mut file: impl io::Read + io::Seek,
     len: u64,
     target: [u32; 2],
     budget: usize,
 ) -> io::Result<Vec<u8>> {
-    use std::io::{BufReader, Read};
+    use std::io::{BufReader, Read, Seek};
     file.rewind()?;
+    let mut src = BufReader::new(file);
     let mut header = [0u8; 54];
-    file.read_exact(&mut header)?;
+    src.read_exact(&mut header[..8])?;
+    if &header[..8] == b"\x89PNG\r\n\x1a\n" {
+        src.rewind()?;
+        let mut reader = png::Decoder::new(src).read_info()?;
+        let info = reader.info();
+        if info.interlaced || info.animation_control.is_some() || info.trns.is_some()
+            || info.color_type != png::ColorType::Rgb || info.bit_depth != png::BitDepth::Eight
+        {
+            return Err(invalid("Неподдерживаемый формат PNG черновика"));
+        }
+        let (w, h) = (u64::from(info.width), u64::from(info.height));
+        let result = scaled_thumbnail(w, h, target, budget, |sums| {
+            let row = reader.next_row()?.ok_or_else(|| invalid("Нет строки PNG"))?;
+            let mut pixels = row.data().chunks_exact(3);
+            accumulate_row(w, sums, || {
+                let rgb = pixels.next().ok_or_else(|| invalid("Неполная строка PNG"))?;
+                Ok([rgb[2], rgb[1], rgb[0]])
+            })
+        })?;
+        reader.finish()?;
+        return Ok(result);
+    }
+    src.read_exact(&mut header[8..])?;
     let field = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
     let w = field(18);
     let h = (field(22) as i32).checked_neg().unwrap_or(0);
@@ -365,7 +399,41 @@ pub(super) fn thumbnail(
     {
         return Err(invalid("Неподдерживаемый формат черновика"));
     }
-    let (w, h) = (u64::from(w), h as u64);
+    scaled_thumbnail(u64::from(w), h as u64, target, budget, |sums| {
+        accumulate_row(u64::from(w), sums, || {
+            let mut pixel = [0; 4];
+            src.read_exact(&mut pixel)?;
+            Ok([pixel[0], pixel[1], pixel[2]])
+        })
+    })
+}
+
+fn accumulate_row(
+    w: u64,
+    sums: &mut [[u64; 3]],
+    mut next_bgr: impl FnMut() -> io::Result<[u8; 3]>,
+) -> io::Result<()> {
+    let tw = sums.len() as u64;
+    for (x, sum) in sums.iter_mut().enumerate() {
+        let x = x as u64;
+        for _ in x * w / tw..(x + 1) * w / tw {
+            let pixel = next_bgr()?;
+            for c in 0..3 { sum[c] += u64::from(pixel[c]); }
+        }
+    }
+    Ok(())
+}
+
+fn scaled_thumbnail(
+    w: u64,
+    h: u64,
+    target: [u32; 2],
+    budget: usize,
+    mut read_row: impl FnMut(&mut [[u64; 3]]) -> io::Result<()>,
+) -> io::Result<Vec<u8>> {
+    if w == 0 || h == 0 || w * h > u64::MAX / 255 {
+        return Err(invalid("Неверные размеры черновика"));
+    }
     let scale = (target[0].max(1) as f64 / w as f64)
         .min(target[1].max(1) as f64 / h as f64)
         .min(1.);
@@ -373,12 +441,17 @@ pub(super) fn thumbnail(
         (w as f64 * scale).round().max(1.) as u64,
         (h as f64 * scale).round().max(1.) as u64,
     );
-    if tw * th > (budget.saturating_sub(54) / 4) as u64 || budget < 58 {
+    if tw * th > (budget.min(GALLERY_BITMAP_BUDGET).saturating_sub(54) / 4) as u64 {
         return Err(io::Error::other("Превышен лимит памяти галереи"));
     }
+    let mut header = [0u8; 54];
+    header[..2].copy_from_slice(b"BM");
     let bytes = (tw * th * 4) as u32;
     for (at, v) in [
         (2, bytes + 54),
+        (10, 54),
+        (14, 40),
+        (26, 0x0020_0001),
         (18, tw as u32),
         (22, (-(th as i32)) as u32),
         (34, bytes),
@@ -387,24 +460,12 @@ pub(super) fn thumbnail(
     }
     let mut out = Vec::with_capacity(54 + bytes as usize);
     out.extend_from_slice(&header);
-    let mut src = BufReader::new(file);
     // Box-average source coverage rather than dropping fine strokes between samples.
     let mut sums = vec![[0u64; 3]; tw as usize];
     for y in 0..th {
         let rows = (y + 1) * h / th - y * h / th;
         sums.fill([0; 3]);
-        for _ in 0..rows {
-            for (x, sum) in sums.iter_mut().enumerate() {
-                let x = x as u64;
-                for _ in x * w / tw..(x + 1) * w / tw {
-                    let mut pixel = [0; 4];
-                    src.read_exact(&mut pixel)?;
-                    for c in 0..3 {
-                        sum[c] += u64::from(pixel[c]);
-                    }
-                }
-            }
-        }
+        for _ in 0..rows { read_row(&mut sums)?; }
         for (x, sum) in sums.iter().enumerate() {
             let x = x as u64;
             let n = rows * ((x + 1) * w / tw - x * w / tw);
@@ -415,54 +476,56 @@ pub(super) fn thumbnail(
     Ok(out)
 }
 
-fn visit<T>(
-    state_dir: &Path,
-    folder: &Path,
-    delete: bool,
-    mut inspect: impl FnMut(File, File) -> io::Result<T>,
-) -> io::Result<Vec<(PathBuf, T)>> {
-    use std::io::Read;
+struct ReceiptStore {
+    _directory: Vec<File>,
+    _state: Vec<File>,
+    folder_id: String,
+}
+
+fn receipt_store(state_dir: &Path, folder: &Path) -> io::Result<Option<ReceiptStore>> {
     // A missing receipt store means zero owned drafts only if the selected folder
     // can actually be opened; otherwise settings must show the folder error.
-    let dir = pin_with_leaf_access(folder, false, LIST_DIRECTORY)?;
-    let _state = match pin(state_dir, false) {
-        Err(e) if e.kind() == NOT_FOUND => return Ok(vec![]),
+    let directory = pin_with_leaf_access(folder, false, LIST_DIRECTORY)?;
+    let state = match pin(state_dir, false) {
+        Err(e) if e.kind() == NOT_FOUND => return Ok(None),
         r => r?,
     };
-    let folder_id = match object_id(dir.last().unwrap(), false) {
+    let folder_id = match object_id(directory.last().unwrap(), false) {
         Err(e)
             if e.raw_os_error() == Some(2)
                 || e.raw_os_error() == Some(1168)
                 || e.raw_os_error() == Some(4312) =>
         {
-            return Ok(vec![]);
+            return Ok(None);
         }
         r => hex(&r?),
     };
-    let mut found = vec![];
-    for entry in fs::read_dir(state_dir)? {
-        let path = entry?.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("receipt") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
+    Ok(Some(ReceiptStore { _directory: directory, _state: state, folder_id }))
+}
+
+fn valid_draft_stem(stem: &str) -> bool {
+    let Some((stamp, index)) = stem.strip_prefix("Highlight-").and_then(|key| key.split_once('-')) else {
+        return false;
+    };
+    stamp.len() == 32 && index.len() == 8 && stamp.bytes().chain(index.bytes()).all(|b| b.is_ascii_hexdigit())
+}
+
+impl ReceiptStore {
+    fn open_tile(&self, state: &Path, folder: &Path, path: &Path) -> io::Result<Option<(File, File)>> {
+        if path.parent() != Some(folder) { return Ok(None); }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()).filter(|s| valid_draft_stem(s)) else {
+            return Ok(None);
         };
-        let Some(key) = stem.strip_prefix("Highlight-") else {
-            continue;
+        let receipt = match path.extension().and_then(|s| s.to_str()) {
+            Some("png") => state.join(format!("{stem}.png.receipt")),
+            Some("bmp") => state.join(format!("{stem}.receipt")),
+            _ => return Ok(None),
         };
-        let Some((stamp, index)) = key.split_once('-') else {
-            continue;
-        };
-        if stamp.len() != 32
-            || index.len() != 8
-            || !stamp
-                .bytes()
-                .chain(index.bytes())
-                .all(|b| b.is_ascii_hexdigit())
-        {
-            continue;
-        }
+        self.open_owned(path, &receipt, false)
+    }
+
+    fn open_owned(&self, image: &Path, record_path: &Path, delete: bool) -> io::Result<Option<(File, File)>> {
+        use std::io::Read;
         let open = |p: &Path| {
             OpenOptions::new()
                 .access_mode(0x80000000 | if delete { DELETE } else { 0 })
@@ -470,41 +533,67 @@ fn visit<T>(
                 .custom_flags(NO_FOLLOW)
                 .open(p)
         };
-        let receipt = open(&path)?;
+        let receipt = open(record_path)?;
         let md = receipt.metadata()?;
         if !md.is_file() || md.file_attributes() & REPARSE != 0 || md.len() != 152 {
-            continue;
+            return Ok(None);
         }
         let mut record = [0u8; 152];
         (&receipt).read_exact(&mut record)?;
-        if &record[..32] != folder_id.as_bytes() {
-            continue;
+        if &record[..32] != self.folder_id.as_bytes() {
+            return Ok(None);
         }
-        let image = folder.join(format!("{stem}.bmp"));
-        let file = match open(&image) {
-            Err(e) if e.kind() == NOT_FOUND => continue,
+        let file = match open(image) {
+            Err(e) if e.kind() == NOT_FOUND => return Ok(None),
             r => r?,
         };
         let md = file.metadata()?;
         if !md.is_file() || md.file_attributes() & REPARSE != 0 {
-            continue;
+            return Ok(None);
         }
         match identity(&file, false) {
             Ok(id) if id.as_bytes() == &record[32..88] => (),
-            Ok(_) => continue,
+            Ok(_) => return Ok(None),
             Err(e)
                 if e.raw_os_error() == Some(2)
                     || e.raw_os_error() == Some(1168)
                     || e.raw_os_error() == Some(4312) =>
             {
-                continue;
+                return Ok(None);
             }
             Err(e) => return Err(e),
         }
         if digest(&file)?.as_bytes() != &record[88..] {
+            return Ok(None);
+        }
+        Ok(Some((file, receipt)))
+    }
+}
+
+fn visit<T>(
+    state_dir: &Path,
+    folder: &Path,
+    delete: bool,
+    mut inspect: impl FnMut(File, File) -> io::Result<T>,
+) -> io::Result<Vec<(PathBuf, T)>> {
+    let Some(store) = receipt_store(state_dir, folder)? else { return Ok(vec![]); };
+    let mut found = vec![];
+    for entry in fs::read_dir(state_dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("receipt") {
             continue;
         }
-        found.push((image, inspect(file, receipt)?));
+        let Some(key) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        // Old receipts imply BMP. Bind new receipts to PNG explicitly, so a
+        // locked namesake or hard link under the other suffix is never opened.
+        let (stem, extension) = key.strip_suffix(".png").map_or((key, "bmp"), |stem| (stem, "png"));
+        if !valid_draft_stem(stem) { continue; }
+        let image = folder.join(format!("{stem}.{extension}"));
+        if let Some((file, receipt)) = store.open_owned(&image, &path, delete)? {
+            found.push((image, inspect(file, receipt)?));
+        }
     }
     found.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(found)
@@ -516,12 +605,13 @@ pub(super) fn list(state_dir: &Path, folder: &Path) -> io::Result<Vec<PathBuf>> 
         .collect())
 }
 
+#[cfg(test)]
 pub(super) fn gallery(
     state_dir: &Path,
     folder: &Path,
     target: [u32; 2],
 ) -> io::Result<Vec<GalleryEntry>> {
-    let mut remaining = 128 * 1024 * 1024;
+    let mut remaining = GALLERY_BITMAP_BUDGET;
     Ok(visit(state_dir, folder, false, |file, _| {
         let image = thumbnail(&file, file.metadata()?.len(), target, remaining)?;
         remaining -= image.len();
@@ -535,28 +625,96 @@ pub(super) fn gallery(
     .collect())
 }
 
-pub(super) fn clear_selected(
+// Keep both the ancestors and the verified object pinned until ShellExecute
+// returns. Opening one tile must not depend on access to unrelated originals.
+pub(super) fn with_original<T>(
+    state: &Path, folder: &Path, path: &Path, open: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<T> {
+    let store = receipt_store(state, folder)?.ok_or_else(|| invalid("Gallery changed"))?;
+    let _pair = store.open_tile(state, folder, path)?.ok_or_else(|| invalid("Gallery changed"))?;
+    open(path)
+}
+
+// Both operations run on background workers. Keep the deny-delete handles
+// for ownership checks, but never race our own reader against confirmed G5.
+static GALLERY_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+thread_local! { static AFTER_OPEN: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) }; }
+
+// Revalidate only the requested paths. A missing or replaced entry must not
+// expose the replacement file or invalidate unrelated thumbnails in the page.
+pub(super) fn gallery_page(
     state_dir: &Path,
     folder: &Path,
-    expected: &[PathBuf],
-) -> io::Result<usize> {
-    let entries = visit(state_dir, folder, true, |file, receipt| Ok((file, receipt)))?;
-    let mut expected: Vec<_> = expected.iter().collect();
-    expected.sort();
-    if !entries.iter().map(|e| &e.0).eq(expected) {
-        return Err(invalid("Список черновиков изменился"));
+    paths: &[PathBuf],
+    target: [u32; 2],
+    budget: usize,
+) -> io::Result<Vec<GalleryEntry>> {
+    let _guard = GALLERY_IO.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(store) = receipt_store(state_dir, folder)? else { return Ok(vec![]); };
+    let mut remaining = budget.min(GALLERY_BITMAP_BUDGET);
+    let mut entries = Vec::new();
+    for path in paths {
+        if remaining < 58 { break; }
+        let result = store.open_tile(state_dir, folder, path).and_then(|owned| {
+            owned.map(|(file, _receipt)| {
+                #[cfg(test)]
+                if let Some(hook) = AFTER_OPEN.take() { hook(); }
+                thumbnail(&file, file.metadata()?.len(), target, remaining)
+            }).transpose()
+        });
+        if let Ok(Some(thumbnail_bmp)) = result {
+            remaining -= thumbnail_bmp.len();
+            entries.push(GalleryEntry { path: path.clone(), thumbnail_bmp });
+        }
     }
+    Ok(entries)
+}
+
+#[derive(Debug)]
+pub(super) enum ClearError {
+    Changed,
+    BeforeRemoval(io::Error),
+    Partial(io::Error),
+}
+
+fn remove_verified<T>(
+    entries: Vec<(PathBuf, (T, T))>,
+    dispose: impl Fn(&T) -> io::Result<()>,
+) -> Result<usize, ClearError> {
     let n = entries.len();
-    for (_, (file, receipt)) in entries {
-        dispose(&file)?;
+    for (index, (_, (file, receipt))) in entries.into_iter().enumerate() {
+        dispose(&file).map_err(|error| {
+            if index == 0 { ClearError::BeforeRemoval(error) } else { ClearError::Partial(error) }
+        })?;
+        // The image is already gone even if its receipt cannot be removed.
         drop(file);
-        dispose(&receipt)?;
+        dispose(&receipt).map_err(ClearError::Partial)?;
     }
     Ok(n)
 }
 
-pub(super) fn clear_confirmed(state_dir: &Path, folder: &Path) -> io::Result<usize> {
-    clear_selected(state_dir, folder, &list(state_dir, folder)?)
+pub(super) fn clear_selected(
+    state_dir: &Path,
+    folder: &Path,
+    expected: &[PathBuf],
+) -> Result<usize, ClearError> {
+    let _guard = GALLERY_IO.lock().unwrap_or_else(|e| e.into_inner());
+    let entries = visit(state_dir, folder, true, |file, receipt| Ok((file, receipt)))
+        .map_err(ClearError::BeforeRemoval)?;
+    let mut expected: Vec<_> = expected.iter().collect();
+    expected.sort();
+    if !entries.iter().map(|e| &e.0).eq(expected) {
+        return Err(ClearError::Changed);
+    }
+    remove_verified(entries, dispose)
+}
+
+#[cfg(test)]
+pub(super) fn clear_confirmed(state_dir: &Path, folder: &Path) -> Result<usize, ClearError> {
+    let expected = list(state_dir, folder).map_err(ClearError::BeforeRemoval)?;
+    clear_selected(state_dir, folder, &expected)
 }
 
 #[cfg(test)]
@@ -666,6 +824,105 @@ mod tests {
     }
 
     #[test]
+    fn gallery_page_does_not_limit_catalog_or_change_originals() {
+        let root = TestRoot::new("gallery-page");
+        let state = root.0.join("state");
+        let folder = root.0.join("drafts");
+        fs::create_dir(&folder).unwrap();
+        let mut sources = std::collections::BTreeMap::new();
+        let original = [32, 18];
+        for value in 1..=7u32 {
+            let pixels = vec![value; (original[0] * original[1]) as usize];
+            let path = save(&state, &folder, original[0], original[1], &pixels).unwrap();
+            sources.insert(path.clone(), fs::read(&path).unwrap());
+        }
+        let catalog = list(&state, &folder).unwrap();
+        assert_eq!(catalog, sources.keys().cloned().collect::<Vec<_>>());
+        let budget = 2 * (54 + 32 * 18 * 4);
+        let small = gallery_page(&state, &folder, &catalog, [8, 5], budget).unwrap();
+        assert_eq!(small.len(), catalog.len());
+        assert_eq!(gallery_page(&state, &folder, &catalog, original, budget).unwrap().len(), 2);
+        for chunk in catalog.chunks(2) {
+            let page = gallery_page(&state, &folder, chunk, original, budget).unwrap();
+            assert_eq!(page.iter().map(|entry| &entry.path).collect::<Vec<_>>(), chunk.iter().collect::<Vec<_>>());
+            assert!(page.iter().map(|entry| entry.thumbnail_bmp.len()).sum::<usize>() <= budget);
+            for entry in page {
+                let source = &sources[&entry.path];
+                let decoded = image::load_from_memory_with_format(source, image::ImageFormat::Png).unwrap().to_rgb8();
+                assert_eq!(entry.thumbnail_bmp.len(), 54 + 32 * 18 * 4);
+                assert!(entry.thumbnail_bmp[54..].chunks_exact(4).zip(decoded.pixels())
+                    .all(|(thumbnail, rgb)| thumbnail == [rgb[2], rgb[1], rgb[0], 255]));
+                assert_eq!(fs::read(&entry.path).unwrap(), *source);
+            }
+        }
+        let restored = gallery_page(&state, &folder, &catalog, [8, 5], budget).unwrap();
+        assert!(restored.iter().zip(small).all(|(a, b)| a.path == b.path && a.thumbnail_bmp == b.thumbnail_bmp));
+    }
+
+    #[test]
+    #[ignore = "creates forty synthetic PNGs with receipts under the test temp directory"]
+    fn gallery_page_preserves_the_full_catalog_at_the_original_128_mib_limit() {
+        let root = TestRoot::new("gallery-128-mib");
+        let state = root.0.join("state");
+        let folder = root.0.join("drafts");
+        fs::create_dir(&folder).unwrap();
+        let target = [1253u32, 705u32];
+        let bytes = 54 + target[0] as usize * target[1] as usize * 4;
+        assert!(bytes * 40 > GALLERY_BITMAP_BUDGET);
+        let mut pixels = vec![0xffffff; (target[0] * target[1]) as usize];
+        for i in 0..40usize {
+            pixels[i] = 0x182b4d;
+            save(&state, &folder, target[0], target[1], &pixels).unwrap();
+        }
+        let catalog = list(&state, &folder).unwrap();
+        assert_eq!(catalog.len(), 40);
+        let error = gallery(&state, &folder, target).err().expect("eager loading must hit the original budget");
+        assert_eq!(error.to_string(), "Превышен лимит памяти галереи");
+        let normal = [145, 82];
+        let small = gallery_page(&state, &folder, &catalog[..9], normal, GALLERY_BITMAP_BUDGET / 2).unwrap();
+        assert_eq!(small.len(), 9);
+        for paths in [&catalog[..9], &catalog[31..]] {
+            let page = gallery_page(&state, &folder, paths, target, GALLERY_BITMAP_BUDGET / 2).unwrap();
+            assert_eq!(page.iter().map(|entry| &entry.path).collect::<Vec<_>>(), paths.iter().collect::<Vec<_>>());
+            assert!(page.iter().all(|entry| entry.thumbnail_bmp.len() == bytes));
+            assert!(page.iter().map(|entry| entry.thumbnail_bmp.len()).sum::<usize>() <= GALLERY_BITMAP_BUDGET / 2);
+        }
+        let restored = gallery_page(&state, &folder, &catalog[..9], normal, GALLERY_BITMAP_BUDGET / 2).unwrap();
+        assert_eq!(restored.len(), small.len());
+        assert!(restored.iter().zip(small).all(|(a, b)| a.path == b.path && a.thumbnail_bmp == b.thumbnail_bmp));
+        // list() verifies the same receipts and content hashes again.
+        assert_eq!(list(&state, &folder).unwrap(), catalog);
+    }
+
+    #[test]
+    #[ignore = "large synthetic visible page; verifies full resolution and memory pressure"]
+    fn large_visible_png_page_keeps_the_last_tile() {
+        let root = TestRoot::new("visible-png");
+        let state = root.0.join("state");
+        let folder = root.0.join("drafts");
+        fs::create_dir(&folder).unwrap();
+        let target = crate::ui::settings::preview_pixels(8192., 1.);
+        let area = target[0] as usize * target[1] as usize;
+        let mut pixels = vec![0xfefefe; area];
+        let mut catalog = Vec::new();
+        for n in 1..=9 {
+            pixels[0] = 0x102000 + n;
+            pixels[area - 1] = 0x304000 + n;
+            catalog.push(save(&state, &folder, target[0], target[1], &pixels).unwrap());
+        }
+        assert_eq!(list(&state, &folder).unwrap(), catalog);
+        let previous = super::super::settings::TEST_DIR.replace(Some(state));
+        crate::ui::settings::check_visible_page(&folder, &catalog, target, GALLERY_BITMAP_BUDGET,
+            super::super::settings_window::load_gallery_page, |i, bytes| {
+                assert_eq!(bytes.len(), area * 4);
+                assert_eq!(bytes[..4], [i as u8 + 1, 32, 16, 255]);
+                assert_eq!(bytes[bytes.len() - 4..], [i as u8 + 1, 64, 48, 255]);
+                assert!(bytes[4..bytes.len() - 4].chunks_exact(4).all(|p| p == [254, 254, 254, 255]));
+            });
+        super::super::settings::TEST_DIR.replace(previous);
+    }
+
+    #[test]
     fn destination_rejects_state_and_descendants() {
         let root = TestRoot::new("destination");
         let state = root.0.join("state");
@@ -686,8 +943,27 @@ mod tests {
     }
 
     #[test]
-    fn bmp_retry_restart_replacement_and_folder_boundaries() {
-        let root = TestRoot::new("bmp");
+    fn removal_failure_distinguishes_first_image_from_partial_cleanup() {
+        for failed in 0..4 {
+            let entries = vec![(PathBuf::from("a"), (0, 1)), (PathBuf::from("b"), (2, 3))];
+            let next = std::cell::Cell::new(0);
+            let error = remove_verified(entries, |&id| {
+                assert_eq!(id, next.get());
+                next.set(id + 1);
+                if id == failed { Err(io::ErrorKind::PermissionDenied.into()) } else { Ok(()) }
+            }).unwrap_err();
+            assert_eq!(next.get(), failed + 1);
+            match error {
+                ClearError::BeforeRemoval(e) if failed == 0 => assert_eq!(e.kind(), io::ErrorKind::PermissionDenied),
+                ClearError::Partial(e) if failed > 0 => assert_eq!(e.kind(), io::ErrorKind::PermissionDenied),
+                other => panic!("wrong outcome at {failed}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn png_retry_restart_replacement_and_folder_boundaries() {
+        let root = TestRoot::new("png");
         let base = &root.0;
         let state = base.join("state");
         let a = base.join("A");
@@ -702,10 +978,12 @@ mod tests {
         assert!(list(&state, &a).unwrap().is_empty());
         assert!(save(&state, &a, 3, 2, &pixels).is_err());
         assert_eq!(fs::read_dir(&a).unwrap().count(), 0);
-        // Fail only after the complete BMP was flushed and a real partial receipt exists.
+        // Fail only after the complete PNG was flushed and a real partial receipt exists.
+        let mut encoded = Vec::new();
+        super::super::png_frame::encode(&mut encoded, 2, 2, &pixels).unwrap();
         let failure = save_with_receipt(&state, &a, 2, 2, &pixels, |receipt, record| {
             let image = fs::read_dir(&a)?.next().unwrap()?;
-            assert_eq!(image.metadata()?.len(), 70);
+            assert_eq!(image.metadata()?.len(), encoded.len() as u64);
             receipt.write_all(&record[..17])?;
             receipt.sync_all()?;
             assert_eq!(receipt.metadata()?.len(), 17);
@@ -720,29 +998,17 @@ mod tests {
         let other = save(&state, &b, 2, 2, &pixels).unwrap();
         assert_ne!(one, two);
         let bytes = fs::read(&one).unwrap();
-        assert_eq!(bytes.len(), 70);
-        assert_eq!(&bytes[..2], b"BM");
-        assert_eq!(&bytes[18..22], &2i32.to_le_bytes());
-        assert_eq!(&bytes[22..26], &(-2i32).to_le_bytes());
-        assert_eq!(
-            &bytes[54..],
-            &[
-                0x33, 0x22, 0x11, 0, 0x66, 0x55, 0x44, 0, 0x99, 0x88, 0x77, 0, 0xcc, 0xbb, 0xaa, 0
-            ]
-        );
+        assert_eq!(one.extension().unwrap(), "png");
+        super::super::png_frame::assert_frame(&bytes, 2, 2, &pixels);
         let entries = gallery(&state, &a, [160, 90]).unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].path, one);
         assert_eq!(entries[1].path, two);
-        for (sample, source) in entries[0].thumbnail_bmp[54..]
-            .chunks_exact(4)
-            .zip(bytes[54..].chunks_exact(4))
-        {
-            assert_eq!(&sample[..3], &source[..3]);
-            assert_eq!(sample[3], 255);
+        for (sample, source) in entries[0].thumbnail_bmp[54..].chunks_exact(4).zip(pixels) {
+            assert_eq!(sample, (source | 0xff000000).to_le_bytes());
         }
-        assert_eq!(entries[0].thumbnail_bmp.len(), bytes.len());
-        assert!(clear_selected(&state, &a, std::slice::from_ref(&one)).is_err());
+        assert_eq!(entries[0].thumbnail_bmp.len(), 54 + 2 * 2 * 4);
+        assert!(matches!(clear_selected(&state, &a, std::slice::from_ref(&one)), Err(ClearError::Changed)));
         let wide = save(&state, &b, 320, 8, &vec![0xff00; 320 * 8]).unwrap();
         let thumbs = gallery(&state, &b, [160, 90]).unwrap();
         let thumb = &thumbs
@@ -759,9 +1025,9 @@ mod tests {
         assert_eq!(list(&state, &b).unwrap(), vec![other.clone()]);
         // Cancel is a UI decision: no clear_confirmed call. Listing changes nothing.
         assert!(one.exists() && two.exists() && other.exists());
-        fs::rename(&two, a.join("moved.bmp")).unwrap();
+        fs::rename(&two, a.join("moved.png")).unwrap();
         fs::write(&two, &bytes).unwrap();
-        let unrelated = a.join("photo.bmp");
+        let unrelated = a.join("photo.png");
         fs::write(&unrelated, &bytes).unwrap();
         let edited = save(&state, &a, 2, 2, &pixels).unwrap();
         let mut changed = bytes.clone();
@@ -771,9 +1037,161 @@ mod tests {
         assert_eq!(clear_confirmed(&state, &a).unwrap(), 1);
         assert!(!one.exists());
         assert_eq!(fs::read(&edited).unwrap(), changed);
-        for path in [two, other, unrelated, a.join("moved.bmp")] {
+        for path in [two, other, unrelated, a.join("moved.png")] {
             assert_eq!(fs::read(path).unwrap(), bytes);
         }
         assert_eq!(clear_confirmed(&state, &a).unwrap(), 0);
+    }
+
+    #[test]
+    #[ignore = "only the test GPUI window and registered temporary drafts"]
+    fn confirm_once_while_the_page_reader_holds_both_files() {
+        use super::super::{STATE, settings, settings_window as ui};
+        use crate::ui::settings::FolderCommand;
+        use std::{sync::mpsc::channel, time::Duration};
+        let root = TestRoot::new("g5-reader");
+        let state = root.0.join("state");
+        let folder = root.0.join("drafts");
+        fs::create_dir(&folder).unwrap();
+        let draft = save(&state, &folder, 1, 1, &[0xabcdef]).unwrap();
+        let photo = folder.join("unregistered.png");
+        fs::copy(&draft, &photo).unwrap();
+        let (opened, ready) = channel();
+        let (release, resume) = channel();
+        let (s, f, path) = (state.clone(), folder.clone(), draft.clone());
+        let reader = std::thread::spawn(move || {
+            AFTER_OPEN.set(Some(Box::new(move || {
+                opened.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(15)).unwrap();
+            })));
+            gallery_page(&s, &f, &[path], [1, 1], GALLERY_BITMAP_BUDGET).unwrap()
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (passed, result) = channel();
+        let original = draft.clone();
+        gpui::Application::new().with_assets(crate::ui::Icons).run(move |cx| {
+            settings::TEST_DIR.replace(Some(state));
+            STATE.with_borrow_mut(|s| s.draft_folder = Some(folder));
+            let view = ui::open_clear_fixture(cx);
+            cx.spawn(async move |cx| {
+                view.update(cx, |settings, w, cx| {
+                    settings.invoke(FolderCommand::RequestClear, w, cx);
+                    assert_eq!(settings.fixture_confirmation_focus(w), Some((true, false)));
+                }).unwrap();
+                for key in ["tab", "enter"] {
+                    cx.background_executor().timer(Duration::from_millis(50)).await;
+                    gpui::AnyWindowHandle::from(view).update(cx, |_, w, cx| {
+                        w.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+                    }).unwrap();
+                }
+                ui::folder_command(cx, 3, ui::capture_fixture_generation());
+                cx.background_executor().timer(Duration::from_millis(30)).await;
+                let waiting = ui::picker_open() && draft.exists();
+                release.send(()).unwrap();
+                for _ in 0..100 {
+                    if !ui::picker_open() { break; }
+                    cx.background_executor().timer(Duration::from_millis(10)).await;
+                }
+                passed.send(waiting && !ui::picker_open() && !draft.exists()).unwrap();
+                cx.update(|cx| cx.quit()).unwrap();
+            }).detach();
+        });
+        assert_eq!(reader.join().unwrap().len(), 1);
+        assert!(result.recv().unwrap(), "UI must stay responsive and finish one confirmed command");
+        assert!(!original.exists() && photo.exists());
+    }
+
+    #[test]
+    fn mixed_gallery_preserves_photos_and_unregistered_twins() {
+        use super::super::{png_frame, screenshot};
+        let root = TestRoot::new("mixed");
+        let state = root.0.join("state");
+        let folder = root.0.join("drafts");
+        fs::create_dir(&folder).unwrap();
+        let sample = png_frame::sample();
+        let new = save(&state, &folder, sample.width, sample.height, &sample.pixels).unwrap();
+        let png = fs::read(&new).unwrap();
+        png_frame::assert_frame(&png, sample.width, sample.height, &sample.pixels);
+        assert!(png.len() < 54 + sample.pixels.len() * 4);
+
+        // Issue a real legacy receipt, without converting the original on read.
+        let stem = "Highlight-00000000000000000000000000000001-00000000";
+        let old = folder.join(format!("{stem}.bmp"));
+        {
+            let (_state, pinned) = pin_destination(&state, &folder).unwrap();
+            let dir = hex(&object_id(pinned.last().unwrap(), true).unwrap());
+            let mut file = new_file(&old).unwrap();
+            let id = identity(&file, true).unwrap();
+            bmp(&mut file, 2, 1, &[0x102030, 0xff3344]).unwrap();
+            let hash = digest(&file).unwrap();
+            fs::write(state.join(format!("{stem}.receipt")), format!("{dir}{id}{hash}")).unwrap();
+        }
+        let legacy = fs::read(&old).unwrap();
+        let camera = folder.join("Camera.png");
+        screenshot::write_png(&screenshot::Destination::new(camera.clone(), None), &sample).unwrap();
+        let stranger_png = old.with_extension("png");
+        let stranger_bmp = new.with_extension("bmp");
+        fs::write(&stranger_png, &png).unwrap();
+        fs::write(&stranger_bmp, &legacy).unwrap();
+        let locked = OpenOptions::new().read(true).share_mode(0).open(&stranger_png).unwrap();
+        let catalog = list(&state, &folder).unwrap();
+        assert_eq!(catalog, [old.clone(), new.clone()]);
+        for (chosen, other) in [(&old, &new), (&new, &old)] {
+            let _busy = OpenOptions::new().read(true).share_mode(0).open(other).unwrap();
+            assert_eq!(list(&state, &folder).unwrap_err().raw_os_error(), Some(32));
+            with_original(&state, &folder, chosen, |path| {
+                assert_eq!(path, chosen);
+                assert_eq!(fs::remove_file(path).unwrap_err().raw_os_error(), Some(32));
+                Ok(())
+            }).unwrap();
+        }
+        for path in [&stranger_bmp, &stranger_png, &camera] {
+            assert!(with_original(&state, &folder, path, |_| -> io::Result<()> { panic!("unowned file") }).is_err());
+        }
+        for target in [[80, 45], [160, 90], [80, 45]] {
+            let page = gallery_page(&state, &folder, &catalog, target, GALLERY_BITMAP_BUDGET).unwrap();
+            assert_eq!(page.len(), 2);
+            assert_eq!(page[0].path, old);
+            assert_eq!(page[1].path, new);
+            assert_eq!(&page[0].thumbnail_bmp[54..], &[48, 32, 16, 255, 68, 51, 255, 255]);
+            let mut reference = Vec::new();
+            bmp(&mut reference, sample.width, sample.height, &sample.pixels).unwrap();
+            let expected = thumbnail(io::Cursor::new(&reference), reference.len() as u64, target, GALLERY_BITMAP_BUDGET).unwrap();
+            assert_eq!(page[1].thumbnail_bmp, expected);
+        }
+        assert_eq!(fs::read(&old).unwrap(), legacy);
+        assert_eq!(fs::read(&new).unwrap(), png);
+        // Pause the real page reader with both handles open, then confirm once.
+        std::thread::scope(|scope| {
+            use std::sync::mpsc::channel;
+            let (opened, ready) = channel();
+            let (release, resume) = channel();
+            let (started, clearing) = channel();
+            let (s, f, paths) = (&state, &folder, &catalog);
+            let reader = scope.spawn(move || {
+                AFTER_OPEN.set(Some(Box::new(move || {
+                    opened.send(()).unwrap();
+                    resume.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+                })));
+                gallery_page(s, f, paths, [80, 45], GALLERY_BITMAP_BUDGET).unwrap()
+            });
+            ready.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            assert!(GALLERY_IO.try_lock().is_err());
+            assert_eq!(visit(s, f, true, |_, _| Ok(())).unwrap_err().raw_os_error(), Some(32));
+            let deletion = scope.spawn(move || {
+                started.send(()).unwrap();
+                clear_selected(s, f, paths)
+            });
+            clearing.recv().unwrap();
+            release.send(()).unwrap();
+            assert_eq!(reader.join().unwrap().len(), 2);
+            assert_eq!(deletion.join().unwrap().unwrap(), 2);
+        });
+        assert!(!old.exists() && !new.exists());
+        assert!(list(&state, &folder).unwrap().is_empty());
+        assert_eq!(fs::read(camera).unwrap(), png);
+        drop(locked);
+        assert_eq!(fs::read(stranger_png).unwrap(), png);
+        assert_eq!(fs::read(stranger_bmp).unwrap(), legacy);
     }
 }

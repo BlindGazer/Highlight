@@ -50,12 +50,12 @@ pub(super) struct Frame {
 pub(super) fn checked_capture_area(current: RECT, expected: Option<RECT>) -> io::Result<RECT> {
     let edges = |r: RECT| (r.left, r.top, r.right, r.bottom);
     if expected.is_some_and(|area| edges(area) != edges(current)) {
-        return Err(io::Error::other("Область разметки изменилась до захвата черновика"));
+        return Err(io::Error::other("Область разметки изменилась до захвата кадра"));
     }
     Ok(current)
 }
 
-// Called only for an explicit Escape with marks and a configured folder.
+// Called by the draft and camera commands, never from paint processing.
 #[cfg(not(test))]
 pub(super) fn capture_frame(input: HWND, expected: Option<RECT>) -> io::Result<Frame> {
     unsafe {
@@ -115,6 +115,8 @@ pub(super) unsafe fn refresh_marks(hwnd: HWND) -> io::Result<()> {
             return Ok(());
         }
         let mut surface = Surface::new(width, height)?;
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+        let scale = if dpi == 0 { 1. } else { f64::from(dpi) / 96. };
         STATE.with_borrow(|state| {
             // Fresh Surface storage is already initialized to transparent black.
             renderer::render_cleared(
@@ -122,6 +124,7 @@ pub(super) unsafe fn refresh_marks(hwnd: HWND) -> io::Result<()> {
                 width as usize,
                 height as usize,
                 state.drawing.marks(),
+                scale,
             )
         })?;
 
@@ -409,7 +412,7 @@ mod tests {
                         },
                     };
                     source.pixels().fill(0);
-                    renderer::render_cleared(source.pixels(), WIDTH, HEIGHT, [&mark]).unwrap();
+                    renderer::render_cleared(source.pixels(), WIDTH, HEIGHT, [&mark], 1.).unwrap();
                     for (i, pixel) in destination.pixels().iter_mut().enumerate() {
                         let gray = background(i % WIDTH, i / WIDTH);
                         *pixel = u32::from_le_bytes([gray, gray, gray, 255]);
@@ -476,7 +479,7 @@ mod tests {
             },
             geometry: Geometry::Stroke(vec![Point { x: 4, y: 3 }]),
         };
-        renderer::render_cleared(ink.pixels(), 9, 7, [&mark]).unwrap();
+        renderer::render_cleared(ink.pixels(), 9, 7, [&mark], 1.).unwrap();
         veil.pixels().fill(0xff000000);
         for (level, bg) in [(0, 0xc08040), (25, 0x916030), (60, 0x4d331a)] {
             scene.pixels().fill(0xffbbaadd);
@@ -564,17 +567,17 @@ mod tests {
         };
         let mut reference = [u32::MAX; 13 * 9];
         renderer::render(&mut reference, 13, 9, [&mark]).unwrap();
-        renderer::render_cleared(surface.pixels(), 13, 9, [&mark]).unwrap();
+        renderer::render_cleared(surface.pixels(), 13, 9, [&mark], 1.).unwrap();
         assert_eq!(surface.pixels(), &reference);
         assert_eq!(
             surface.pixels()[2 * 13 + 3].to_le_bytes(),
-            [25, 50, 100, 128]
+            [21, 42, 84, 107]
         );
         assert_eq!(surface.pixels()[6 * 13 + 3], 0);
         // SAFETY: The live DC still has this DIB selected, both coordinates
         // lie inside it, and there is no outstanding Rust borrow of the bits.
         let (top, bottom) = unsafe { (GetPixel(surface.dc, 3, 2), GetPixel(surface.dc, 3, 6)) };
-        assert_eq!(top, u32::from_le_bytes([100, 50, 25, 0]));
+        assert_eq!(top, u32::from_le_bytes([84, 42, 21, 0]));
         assert_eq!(bottom, 0);
         renderer::render(surface.pixels(), 13, 9, []).unwrap();
         assert!(surface.pixels().iter().all(|&pixel| pixel == 0));

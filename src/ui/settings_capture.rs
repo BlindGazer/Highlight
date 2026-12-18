@@ -87,9 +87,9 @@ impl CaptureCard {
         let accent = if colors.contrast { colors.ink } else { rgb(if dark { 0x79bcff } else { 0x005a9e }).into() };
         let warning = if colors.contrast { colors.card } else { rgb(if dark { 0x483c22 } else { 0xfff4ce }).into() };
         let marked = included || uncertain;
-        let focus_color = if colors.contrast { colors.ink } else { rgb(if dark { 0xffffff } else { 0x111111 }).into() };
+        let focus_color = colors.focus(window);
         let retry_button = div().id("capture-retry").track_focus(&self.retry).relative().flex_none()
-            .px(px(10.)).py(px(4.)).rounded(px(4.)).border_1().border_color(colors.stroke).bg(colors.card)
+            .px(px(10.)).py(px(4.)).rounded(px(5.)).border_1().border_color(colors.stroke).bg(colors.card)
             .when(self.retry.is_focused(window), |button| button.child(focus_outline(focus_color)))
             .hover(move |e| e.bg(colors.hover))
             .active(move |e| e.bg(colors.pressed)).child(language.text("Повторить", "Retry"))
@@ -105,7 +105,7 @@ impl CaptureCard {
         } else {
             div().pl(px(34.)).pr(px(4.)).text_size(px(12.)).text_color(colors.muted).child(detail)
         };
-        div().flex().flex_none().flex_col().gap(px(6.))
+        div().flex().flex_none().flex_col().gap(px(8.))
             .child(section(language.text("Снимки экрана", "Screenshots")))
             .child(div().flex().flex_col().p(px(12.)).rounded(px(8.)).border_1()
                 .border_color(colors.stroke).bg(colors.card)
@@ -120,14 +120,8 @@ impl CaptureCard {
                         .when(uncertain, |e| e.child(div().w(px(10.)).h(px(2.)).bg(colors.card)))
                         .when(included && !uncertain, |e| e.font_weight(FontWeight::BOLD).child("✓")))
                     .child(div().min_w_0().child(label))
-                    .when(self.toggle.is_focused(window), |row| row.child(focus_outline(focus_color)))
+                    .when(self.toggle.is_focused(window), |row| row.child(focus_outline(focus_color).rounded(px(4.))))
                     .child(automation_geometry(self.bounds[0].clone(), px(1.), client)).on_click(toggle_action))
                 .child(note))
     }
-}
-
-fn focus_outline(color: Hsla) -> Div {
-    // Paint inside the control without affecting its layout or UIA bounds.
-    div().absolute().top(px(-1.)).right(px(-1.)).bottom(px(-1.)).left(px(-1.))
-        .rounded(px(4.)).border_2().border_color(color)
 }

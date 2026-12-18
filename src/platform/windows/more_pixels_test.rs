@@ -1,6 +1,5 @@
 //! Raster controls for real overflow menus with test-only work-area bounds.
 use super::*;
-use gpui::AppContext;
 use crate::ui::{ink_menu::Choice, toolbar::Button as Item};
 
 type Bounds = [i32; 4];
@@ -190,25 +189,31 @@ fn inspect(raw: usize, names: &[&str], focus: usize) -> io::Result<()> {
 }
 
 fn check_f701(ink: &RowInk, row: Bounds, dpi: u32, top: i32, bottom: i32, rim: [i32;2]) -> io::Result<()> {
-    check(ink,row,dpi,true,2)?;
+    // The new caption need not wrap like the old caption. Keep the focus
+    // edges bound to the actual target and the r3 bottom margins.
+    need(!ink.text.is_empty(), "F701 caption is missing")?;
+    check(ink,row,dpi,true,ink.text.len())?;
     let near=|actual:i32,dip:i32|(actual-panel::scale(dip,dpi)).abs()<=2;
-    need(near(top,73) && near(bottom,120) && near(bottom-top,47)
+    need((top-row[1]).abs()<=2 && (bottom-row[3]).abs()<=2
         && near(rim[0]-bottom,4) && near(rim[1]-bottom,5),"F701 focus span or bottom field differs from r3")
 }
 
 #[test]
-fn more_f701_rejects_old_bottom_with_both_text_lines() {
+fn more_f701_rejects_old_bottom_regardless_of_caption_wrapping() {
     let ink=RowInk{icon:726,text:vec![[183,210],[219,246]],focus:[true;4]};
     assert!(check_f701(&ink,[10,163,478,269],216,165,270,[279,281]).is_ok());
     assert!(check_f701(&ink,[10,163,478,257],216,166,257,[279,281]).is_err());
+    let ink=RowInk{icon:726,text:vec![[185,211]],focus:[true;4]};
+    assert!(check_f701(&ink,[10,163,478,236],216,165,237,[246,248]).is_ok());
+    assert!(check_f701(&ink,[10,163,478,236],216,165,224,[246,248]).is_err());
 }
 
 async fn fixture(mut cx: gpui::AsyncApp) -> io::Result<()> {
     need(STATE.with_borrow(|s| s.host.is_null() && !s.active && s.preferences.is_null() && s.draft_folder.is_none()
         && s.draft_folder_read_error.is_none() && s.capture_privacy.setting_state()==(false,false))
         && !settings_window::command_fixture::installed() && settings_window::CAPTURE_OPERATION.with_borrow(Option::is_none),"not a clean real-policy fixture")?;
-    need(Item::Camera.spec(settings_window::language()).1 == "Take a screenshot (Win+Shift+S)",
-        "the F701 two-line raster criterion is scoped to the current EN label")?;
+    need(Item::Camera.spec(settings_window::language()).1 == "Save screenshot",
+        "F701 must exercise the current EN camera command")?;
     let instance=unsafe{GetModuleHandleW(null_mut())};
     let class=WNDCLASSW{hInstance:instance,lpfnWndProc:Some(window_proc),lpszClassName:CLASS,..Default::default()};
     need(unsafe{RegisterClassW(&class)}!=0,"cannot register owned host")?;

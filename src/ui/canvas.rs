@@ -78,6 +78,18 @@ pub(crate) enum CanvasAction {
     FocusPanel,
 }
 
+pub(crate) fn history_action(key: &gpui::Keystroke) -> Option<CanvasAction> {
+    let m = key.modifiers;
+    if !m.control || m.alt || m.platform || m.shift {
+        return None;
+    }
+    match key.key.as_str() {
+        "z" => Some(CanvasAction::Undo),
+        "y" => Some(CanvasAction::Redo),
+        _ => None,
+    }
+}
+
 pub(crate) struct MarkupCanvas {
     marks: Rc<Vec<Mark>>,
     stroke_paths: Rc<RefCell<StrokePaths>>,
@@ -141,12 +153,15 @@ impl Render for MarkupCanvas {
                 if m.alt || m.platform || m.shift {
                     return;
                 }
-                let action = match (m.control, e.keystroke.key.as_str()) {
-                    (true, "z") => CanvasAction::Undo,
-                    (true, "y") => CanvasAction::Redo,
-                    (false, "escape") => CanvasAction::Escape,
-                    (false, "tab" | "f6") => CanvasAction::FocusPanel,
-                    _ => return,
+                let action = if m.control {
+                    let Some(action) = history_action(&e.keystroke) else { return };
+                    action
+                } else {
+                    match e.keystroke.key.as_str() {
+                        "escape" => CanvasAction::Escape,
+                        "tab" | "f6" => CanvasAction::FocusPanel,
+                        _ => return,
+                    }
                 };
                 (this.dispatch)(action);
                 window.prevent_default();
@@ -230,25 +245,22 @@ impl Render for MarkupCanvas {
     }
 }
 
-fn stroke_metrics(brush: Brush, width: f32) -> (f32, u8) {
-    (
-        if brush == Brush::Marker {
-            width * 3.
-        } else {
-            width
-        },
-        brush.opacity(),
-    )
+fn stroke_metrics(brush: Brush, width_dip: f32, scale: f32) -> (f32, u8) {
+    // Centers are physical pixels. Convert the diameter to the same units
+    // before the contour (including its caps) is mapped back to logical DIP.
+    (width_dip * scale, brush.opacity())
 }
 
 #[cfg(test)]
 #[test]
 fn gpui_pen_and_marker_differ_at_the_same_selected_width() {
     for width in [2., 4., 8.] {
-        assert_eq!(stroke_metrics(Brush::Pen, width), (width, 255));
-        let (diameter, alpha) = stroke_metrics(Brush::Marker, width);
-        assert_eq!(diameter, 3. * width);
-        assert!((1..255).contains(&alpha));
+        for scale in [1., 1.25, 2.25] {
+            for (brush, expected) in [(Brush::Pen, 255), (Brush::Marker, 107)] {
+                let (diameter, alpha) = stroke_metrics(brush, width, scale);
+                assert_eq!((diameter / scale, alpha), (width, expected));
+            }
+        }
     }
 }
 
@@ -391,7 +403,7 @@ fn build_paths_with_stroke_fill(
     match &mark.geometry {
         Geometry::Stroke(points) => {
             let Some(first) = points.first() else { return paths };
-            let (diameter, alpha) = stroke_metrics(mark.style.brush, width);
+            let (diameter, alpha) = stroke_metrics(mark.style.brush, width, scale);
             if points.len() == 1 {
                 dot(&mut paths, *first, diameter, alpha);
                 return paths;

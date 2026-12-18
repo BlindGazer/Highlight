@@ -5,7 +5,7 @@ pub(super) const REGULAR_BUTTON: i32 = 36;
 const COMPACT_BUTTON: i32 = 32;
 const DRAWING_TOOLS: [Button; 4] = [Pen, Marker, Rectangle, Ellipse];
 const PARAMETERS: [Button; 2] = [Palette, Width];
-const FULL_ROW: [Button; 9] = [Pen, Marker, Rectangle, Ellipse, Shape, Palette, Width, Dim, Camera];
+pub(super) const FULL_ROW: [Button; 9] = [Pen, Marker, Rectangle, Ellipse, Shape, Palette, Width, Dim, Camera];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RowCommand {

@@ -43,6 +43,13 @@ struct ScreenRail {
     right: f32,
 }
 
+impl ScreenRail {
+    fn from_client(origin: f32, width: f32, scale: f32) -> Self {
+        let inset = (INSET + RAIL_INSET) * scale;
+        Self { left: (origin + inset).round(), right: (origin + width - inset).round() }
+    }
+}
+
 #[derive(Default)]
 struct DragTrack {
     last_screen_x: Option<i32>,
@@ -51,15 +58,27 @@ struct DragTrack {
 }
 
 impl DragTrack {
-    fn sample(&mut self, rail: ScreenRail, screen_x: i32, current: u8) -> Option<u8> {
+    // Reconcile before mapping any new position, even if no movement follows.
+    // A pivot on or beyond an endpoint cannot reach both ends monotonically.
+    fn reflow(active: &mut Option<Self>, rail: ScreenRail, current: u8) -> Option<Event> {
+        let drag = active.as_mut()?;
+        if drag.rail == Some(rail) { return None; }
+        if let Some(x) = drag.last_screen_x {
+            let x = x as f32;
+            if x <= rail.left || x >= rail.right {
+                *active = None;
+                return Some(Event::Save(current));
+            }
+            drag.pivot = Some((x, f32::from(current)));
+        }
+        drag.rail = Some(rail);
+        None
+    }
+
+    fn sample(&mut self, screen_x: i32) -> Option<u8> {
+        let rail = self.rail?;
         let span = rail.right - rail.left;
         if span <= 0. { return None; }
-        if self.rail != Some(rail) {
-            // Rebase at the last physical pointer position and displayed level.
-            // On either side interpolate toward the new visible endpoint.
-            self.pivot = self.last_screen_x.map(|x| (x as f32, f32::from(current)));
-            self.rail = Some(rail);
-        }
         if self.last_screen_x == Some(screen_x) { return None; }
         self.last_screen_x = Some(screen_x);
         let x = screen_x as f32;
@@ -67,15 +86,10 @@ impl DragTrack {
         let level = match self.pivot {
             None => max * (x - rail.left) / span,
             Some((pivot, value)) if x < pivot => {
-                // If the new rail is entirely right of the pointer, its left
-                // endpoint is not reachable by moving left. Keep that direction
-                // usable without reversing the gesture or jumping at the pivot.
-                let distance = if pivot > rail.left { pivot - rail.left } else { span };
-                value * (1. - (pivot - x) / distance)
+                value * (1. - (pivot - x) / (pivot - rail.left))
             }
             Some((pivot, value)) => {
-                let distance = if pivot < rail.right { rail.right - pivot } else { span };
-                value + (max - value) * (x - pivot) / distance
+                value + (max - value) * (x - pivot) / (rail.right - pivot)
             }
         };
         Some(level.clamp(0., max).round() as u8)
@@ -111,16 +125,21 @@ impl Options {
         self.keyboard_focus && self.focus.is_focused(window)
     }
 
+    pub(crate) fn reflow_drag(&mut self, left: f32, width: f32, scale: f32, cx: &mut Context<Self>) {
+        let rail = ScreenRail::from_client(left, width, scale);
+        if let Some(event) = DragTrack::reflow(&mut self.dragging, rail, self.value) {
+            (self.emit)(event);
+            cx.notify();
+        }
+    }
+
     fn slide(&mut self, x: f32, w: &Window, save: bool, cx: &mut Context<Self>) {
-        let mapped = self.dragging.as_mut().and_then(|drag| {
-            let scale = w.scale_factor();
-            let origin = (self.client_left)(w)?;
-            let track = Track::new(w.viewport_size().width.into());
-            let left = origin + (INSET + RAIL_INSET) * scale;
-            let rail = ScreenRail { left: left.round(), right: (left + track.span * scale).round() };
-            let screen_x = (origin + x * scale).round() as i32;
-            drag.sample(rail, screen_x, self.value)
-        });
+        let scale = w.scale_factor();
+        let mapped = if let Some(origin) = (self.client_left)(w) {
+            self.reflow_drag(origin, f32::from(w.viewport_size().width) * scale, scale, cx);
+            let Some(drag) = self.dragging.as_mut() else { return };
+            drag.sample((origin + x * scale).round() as i32)
+        } else { None };
         let Some(value) = mapped.or_else(|| save.then_some(self.value)) else { return };
         if save || self.value != value {
             self.value = value;
@@ -182,18 +201,45 @@ fn stationary_drag_keeps_its_value_but_movement_uses_the_current_rail() {
     let original = ScreenRail { left: 329., right: 521. };
     for changed in [ScreenRail { left: 329., right: 485. }, ScreenRail { left: 369., right: 561. }] {
         for direction in [-1, 1] {
-            let mut drag = DragTrack::default();
-            assert_eq!(drag.sample(original, 425, 30), Some(30));
-            assert_eq!(drag.sample(changed, 425, 30), None);
+            let mut active = Some(DragTrack::default());
+            assert!(DragTrack::reflow(&mut active, original, 30).is_none());
+            assert_eq!(active.as_mut().unwrap().sample(425), Some(30));
+            assert!(DragTrack::reflow(&mut active, changed, 30).is_none());
+            let drag = active.as_mut().unwrap();
+            assert_eq!(drag.sample(425), None);
             let mut value = 30;
             for distance in [1, 8, 16] {
-                let next = drag.sample(changed, 425 + direction * distance, value).unwrap();
+                let next = drag.sample(425 + direction * distance).unwrap();
                 assert!(if direction < 0 { next <= value } else { next >= value });
                 value = next;
             }
             assert!(if direction < 0 { value < 30 } else { value > 30 });
-            assert_eq!(drag.sample(changed, changed.right as i32, value), Some(60));
-            assert_eq!(drag.sample(changed, changed.left as i32, 60), Some(0));
+            assert_eq!(drag.sample(changed.right as i32), Some(60));
+            assert_eq!(drag.sample(changed.left as i32), Some(0));
+        }
+    }
+}
+
+#[test]
+fn reflow_finishes_once_at_or_beyond_either_end_but_not_on_an_unchanged_rail() {
+    for scale in [1, 2] {
+        let rail = |left: i32| ScreenRail::from_client(((left - 29) * scale) as f32,
+            (250 * scale) as f32, scale as f32);
+        for left in [449, 425, 233, 209] {
+            let mut active = Some(DragTrack::default());
+            assert!(DragTrack::reflow(&mut active, rail(329), 14).is_none());
+            assert_eq!(active.as_mut().unwrap().sample(425 * scale), Some(30));
+            assert!(matches!(DragTrack::reflow(&mut active, rail(left), 30), Some(Event::Save(30))));
+            assert!(active.is_none());
+            assert!(DragTrack::reflow(&mut active, rail(left), 30).is_none());
+            for (x, level) in [(left, 0), (left + 192, 60)] {
+                active = Some(DragTrack::default());
+                assert!(DragTrack::reflow(&mut active, rail(left), 30).is_none());
+                assert_eq!(active.as_mut().unwrap().sample(x * scale), Some(level));
+                assert_eq!(active.as_mut().unwrap().sample((left - 8) * scale), Some(0));
+                assert!(DragTrack::reflow(&mut active, rail(left), 0).is_none());
+                assert_eq!(active.as_mut().unwrap().sample((left + 96) * scale), Some(30));
+            }
         }
     }
 }
