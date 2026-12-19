@@ -36,12 +36,15 @@ using System;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Principal;
+using System.Text;
 using Microsoft.Win32.SafeHandles;
 
 public sealed class InstallerDesktopAccess : ObjectSecurity<int>, IDisposable {
     [DllImport("user32.dll")] static extern IntPtr GetProcessWindowStation();
     [DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint thread);
     [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint QueryDosDevice(string device, StringBuilder target, int capacity);
     readonly SafeFileHandle handle;
     readonly AccessRule<int> rule;
 
@@ -49,6 +52,11 @@ public sealed class InstallerDesktopAccess : ObjectSecurity<int>, IDisposable {
         new InstallerDesktopAccess(GetProcessWindowStation(), sid, 0x2012B); // read, enumerate, atoms, create desktop
     public static InstallerDesktopAccess Desktop(SecurityIdentifier sid) =>
         new InstallerDesktopAccess(GetThreadDesktop(GetCurrentThreadId()), sid, 0x200C7); // objects, windows, menus, enumerate
+
+    public static string NtDevice(string drive) {
+        var target = new StringBuilder(32768);
+        return QueryDosDevice(drive, target, target.Capacity) != 0 ? target.ToString().Split('\0')[0] : null;
+    }
 
     InstallerDesktopAccess(IntPtr borrowed, SecurityIdentifier sid, int rights)
         : this(new SafeFileHandle(borrowed, false), sid, rights) {}
@@ -96,8 +104,18 @@ try {
                        '-PackageHash',$PackageHash,'-AppHash',$AppHash,'-Python',(Get-Command python.exe).Source)) {
         $start.ArgumentList.Add($arg)
     }
-    $child = [Diagnostics.Process]::Start($start)
+    $trace = $null
+    $qualified = $false
     try {
+        . "$PSScriptRoot/installer-file-trace.ps1"
+        $trace = Start-InstallerFileTrace $root
+    } catch {
+        Write-Host "Installer file trace unavailable ($($_.Exception.GetType().Name))."
+    }
+    $child = $null
+    $output = ''
+    try {
+        $child = [Diagnostics.Process]::Start($start)
         $stdout = $child.StandardOutput.ReadToEndAsync()
         $stderr = $child.StandardError.ReadToEndAsync()
         $timedOut = !$child.WaitForExit(720000)
@@ -117,7 +135,11 @@ try {
         if (($output -split '\r?\n') -notcontains "Verified installer SHA256=$PackageHash") {
             throw 'Installer test returned without confirming the package hash'
         }
-    } finally { $child.Dispose() }
+        $qualified = $true
+    } finally {
+        if ($trace) { Complete-InstallerFileTrace $trace $name $output -Report:(!$qualified) }
+        if ($child) { $child.Dispose() }
+    }
 } finally {
     $password.Dispose()
     try { if ($desktop) { $desktop.Dispose() } }
