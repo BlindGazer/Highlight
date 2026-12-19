@@ -1,6 +1,7 @@
 # Build from the reviewed preview, using a pinned portable compiler (no host install).
-[CmdletBinding()]param([Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedSha256,[Parameter(Mandatory)][string]$Python)
+[CmdletBinding()]param([Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedSha256)
 $ErrorActionPreference='Stop'
+# Compile only. The release workflow tests the exact uploaded package on a separate VM.
 $root=(Resolve-Path "$PSScriptRoot/..").Path;$app=Join-Path $root 'target/local-preview/current/highlight.exe';$license=Join-Path $root 'LICENSE.md'
 if((Get-FileHash $app).Hash -ne $ExpectedSha256){throw 'Wrong preview bytes'}
 $tool=Join-Path $root 'target/toolchain/inno';[void][IO.Directory]::CreateDirectory($tool)
@@ -16,7 +17,9 @@ try{
  & $iscc --quiet-progress "--define=AppPayload=$app" "--define=LicenseFile=$license" "--define=AppVersion=$version" "--define=OutputDir=$stage" "--output-dir=$stage" "--output-filename=Highlight-Setup-x64" "$PSScriptRoot/Highlight.iss"
  if($LASTEXITCODE){throw "ISCC exit $LASTEXITCODE"};if((Get-FileHash $app).Hash -ne $ExpectedSha256){throw 'Preview changed during build'}
  $built=Join-Path $stage $artifact;if(!(Test-Path $built -PathType Leaf)){throw 'Package not created'};$candidate=(Get-FileHash -LiteralPath $built).Hash
- & "$root/tests/check_removal_routes.ps1" -Package $built -PackageHash $candidate -AppHash $ExpectedSha256 -Python $Python
- if((Get-FileHash -LiteralPath $built).Hash -ne $candidate){throw 'Candidate changed after tests'}
- [IO.File]::Copy($built,(Join-Path $out $artifact),$true);Get-FileHash (Join-Path $out $artifact)
+ $destination=Join-Path $out $artifact
+ [IO.File]::Copy($built,$destination,$true)
+ $copied=Get-FileHash -LiteralPath $destination
+ if($copied.Hash -ne $candidate){throw 'Package changed during copy'}
+ $copied
 }finally{if((Split-Path -Parent $stage) -ne $out -or (Split-Path -Leaf $stage) -notmatch '^[0-9a-f]{32}$'){throw 'Unexpected staging path'};[IO.File]::Delete((Join-Path $stage $artifact));[IO.Directory]::Delete($stage)}

@@ -1,3 +1,4 @@
-/.handoff/
-/.memory/
-/target/
+target/
+.agents/.handoff/
+.agents/.memory/
+.agents/.temp/

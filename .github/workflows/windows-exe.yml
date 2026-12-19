@@ -1,31 +1,173 @@
 name: Build Windows EXE
 
-on: [push, workflow_dispatch]
+on:
+  workflow_dispatch:
+    inputs:
+      installer_run_id:
+        description: 'Test a completed build from this commit instead of building (run ID)'
+        type: string
+        required: false
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  installer:
+    if: github.event_name == 'workflow_dispatch' && inputs.installer_run_id != ''
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/installer.yml
+    with:
+      run_id: ${{ inputs.installer_run_id }}
+      commit: ${{ github.sha }}
+
+  check:
+    if: github.event_name != 'workflow_dispatch' || inputs.installer_run_id == ''
     runs-on: windows-2022
+    outputs:
+      portable_id: ${{ steps.portable.outputs.artifact-id }}
+      portable_hash: ${{ steps.build.outputs.sha256 }}
+    env:
+      # Keep Cargo intermediates outside both checkouts, on this runner only.
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    defaults:
+      run:
+        working-directory: checked
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          path: checked
+          fetch-depth: 0
           persist-credentials: false
-      - name: Install stable Rust for Windows x64
-        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
-      - name: Run unit tests
-        run: cargo +stable-x86_64-pc-windows-msvc test --locked --release --bin highlight
-      - name: Build Highlight
-        run: cargo +stable-x86_64-pc-windows-msvc build --locked --release --bin highlight
-      - name: Include the license beside the executable
-        run: Copy-Item LICENSE.md target/release/LICENSE.md
-      - name: Upload executable
-        uses: actions/upload-artifact@v4
+      - name: Check the proposed merge ${{ github.sha }} and release policy
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if ($env:BASE -and $env:BASE -notmatch '^0+$') { python -B scripts/release/version.py check --base $env:BASE } else { python -B scripts/release/version.py check }
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B scripts/release/publish.py check-notes
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B -m unittest discover -s tests/release
+      - run: cargo +stable test --locked --release --bin highlight
+      # PR candidates use HEAD, never the synthetic merge tested above. A push is already on HEAD.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        id: candidate_source
+        if: >-
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          (startsWith(github.head_ref, 'feature/') || startsWith(github.head_ref, 'bugfix/'))
         with:
-          name: highlight-windows-x64-${{ github.sha }}-${{ github.run_attempt }}
-          path: |
-            target/release/highlight.exe
-            target/release/LICENSE.md
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate-source
+          persist-credentials: false
+      - name: Verify and test the exact PR HEAD
+        if: steps.candidate_source.outcome == 'success'
+        working-directory: candidate-source
+        run: |
+          python -B scripts/release/version.py check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo +stable test --locked --release --bin highlight
+      - name: Compile the portable candidate
+        id: build
+        if: github.event_name == 'push' || steps.candidate_source.outcome == 'success'
+        working-directory: ${{ github.event_name == 'pull_request' && 'candidate-source' || 'checked' }}
+        run: |
+          cargo +stable build --locked --release --bin highlight
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $app = Join-Path $env:CARGO_TARGET_DIR 'release/highlight.exe'
+          "sha256=$((Get-FileHash -LiteralPath $app).Hash)" >> $env:GITHUB_OUTPUT
+      - name: Transfer the portable EXE to packaging
+        id: portable
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: portable-${{ github.run_attempt }}
+          path: target/release/highlight.exe
           if-no-files-found: error
           retention-days: 14
+
+  package:
+    needs: check
+    # Keep the event boundary even if the producing job exposes a portable ID.
+    if: >-
+      needs.check.outputs.portable_id != '' && (github.event_name == 'push' ||
+      (github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      (startsWith(github.head_ref, 'feature/') || startsWith(github.head_ref, 'bugfix/'))))
+    outputs:
+      archive_id: ${{ steps.archive.outputs.artifact-id }}
+      archive_hash: ${{ steps.archive.outputs.artifact-digest }}
+      archive_url: ${{ steps.archive.outputs.artifact-url }}
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.check.outputs.portable_id }}
+          path: target/local-preview/current
+      - name: Build installer without running it
+        env:
+          BEFORE: ${{ github.event.before }}
+          PORTABLE_SHA256: ${{ needs.check.outputs.portable_hash }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $app = 'target/local-preview/current/highlight.exe'
+          $hash = (Get-FileHash -LiteralPath $app).Hash
+          if ($hash -ne $env:PORTABLE_SHA256) { throw 'Portable changed during transfer' }
+          python -B -c "from pathlib import Path; import sys; license=Path('LICENSE.md').read_bytes(); sys.exit(0 if license and license in Path('$app').read_bytes() else 'Missing embedded license')"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ./packaging/build.ps1 -ExpectedSha256 $hash
+          if ((Get-FileHash $app).Hash -ne $hash) { throw 'Portable changed during packaging' }
+          python -B scripts/release/publish.py manifest
+      - id: archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: candidate-${{ github.run_attempt }}
+          path: |
+            target/local-preview/current/highlight.exe
+            target/local-preview/package/Highlight-Setup-x64.exe
+            target/local-preview/manifest.json
+          if-no-files-found: error
+          retention-days: 14
+
+  qualification:
+    needs: package
+    if: github.event_name == 'pull_request'
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/installer.yml
+    with:
+      run_id: ${{ format('{0}', github.run_id) }}
+      commit: ${{ github.event.pull_request.head.sha }}
+      archive_id: ${{ needs.package.outputs.archive_id }}
+      archive_hash: ${{ needs.package.outputs.archive_hash }}
+
+  candidate:
+    name: Highlight / Кандидат PR
+    if: always() && github.event_name == 'pull_request'
+    needs: [check, package, qualification]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Report this attempt, even if the installer failed
+        env:
+          CHECK: ${{ needs.check.result }}
+          PACKAGE: ${{ needs.package.result }}
+          INSTALLER: ${{ needs.qualification.result }}
+          ARCHIVE_ID: ${{ needs.package.outputs.archive_id }}
+          ARCHIVE_HASH: ${{ needs.package.outputs.archive_hash }}
+          ARCHIVE_URL: ${{ needs.package.outputs.archive_url }}
+        run: python3 -I -B scripts/release/publish.py candidate

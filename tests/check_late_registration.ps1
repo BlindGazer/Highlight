@@ -17,7 +17,8 @@ if($FailRegistration){
  $afterDirs=@((Get-ChildItem -LiteralPath $r -Force -Recurse -Directory).FullName|Sort-Object);if(Compare-Object $beforeDirs $afterDirs){throw "Rollback changed directory tree: $r"}
  if([IO.File]::ReadAllText($link) -cne $n){throw 'Wrong competitor'};[IO.File]::Delete($link)
  $k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($sub,$true);try{if($k.GetValue('FixtureNonce') -cne $n){throw 'Wrong registration'};$k.DeleteValue('FixtureNonce');$empty=$k.ValueCount -eq 0 -and $k.SubKeyCount -eq 0}finally{$k.Dispose()};if(!$Legacy){if(!$empty){throw 'Unexpected registry residue'};[Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($sub)}
- if($Legacy){$env:HIGHLIGHT_CHECK_RESTORED_LEGACY='1';try{& $Python -B "$PSScriptRoot/probe_start_link.py";if($LASTEXITCODE -ne 0){throw 'Restored original EXE failed to launch'};Write-Host "Restored legacy app PID $([IO.File]::ReadAllText("$r/link-pid.txt"))";[IO.File]::Delete("$r/link-pid.txt")}finally{Remove-Item Env:HIGHLIGHT_CHECK_RESTORED_LEGACY}}
+  # The restored alpha.7 files are inert. Verify the receipt before retrying the real package.
+  if($Legacy){& "$PSScriptRoot/prepare_legacy_migration.ps1" -Id $id -VerifyOnly}
  $again=Start-Process $pkg -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$app`"" -Wait -PassThru;if($again.ExitCode -ne 0){throw 'Retry after removing competitor failed'}
 }
 & $Python -B "$PSScriptRoot/probe_start_link.py";if($LASTEXITCODE -ne 0){throw 'Link failed after committed installation'}

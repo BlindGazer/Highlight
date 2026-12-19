@@ -1,15 +1,86 @@
-# Recreate one alpha.7 installation from its historical source, never run its broken GUI.
-[CmdletBinding()]param([Parameter(Mandatory)][guid]$Id,[switch]$Disabled)
-$ErrorActionPreference='Stop'
-if(([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Expected ordinary token'}
-$repo=(Resolve-Path "$PSScriptRoot/..").Path;$idN=$Id.ToString('N');$root=Join-Path $env:TEMP "Highlight-Setup-Test-$idN";$key="HKCU:\Software\Highlight.Setup.Tests\$idN";if((Test-Path $root) -or (Test-Path $key)){throw 'Existing fixture'}
-$app=Join-Path $root 'App path';$scratch=Join-Path $root 'build';[void][IO.Directory]::CreateDirectory($scratch);$source=Join-Path $repo 'packaging/Setup.cs';if((git -C $repo hash-object $source) -ne '5929d76a6a0d1696e75c92c9417a27d1c780062c'){throw 'Wrong legacy recipe'}
-$payload=Join-Path $repo 'target/local-preview/current/highlight.exe';if((Get-FileHash $payload).Hash -ne '3E763ADA8240EE328535E6D5FFC0144DCB9B47567E993B4D0F565F001B35DCBC'){throw 'Original alpha.7 payload required; do not substitute another EXE'}
-$meta=Join-Path $scratch 'Version.cs';$package=Join-Path $scratch 'Highlight-Setup-x64.exe';$license=Join-Path $repo 'LICENSE.md';try{
- [IO.File]::WriteAllText($meta,'using System.Reflection;[assembly:AssemblyTitle("Highlight Setup")][assembly:AssemblyProduct("Highlight")][assembly:AssemblyVersion("0.1.0.0")][assembly:AssemblyFileVersion("0.1.0.0")][assembly:AssemblyInformationalVersion("0.1.0-alpha.7")]')
- & "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll "/resource:$payload,highlight.exe" "/resource:$license,LICENSE.md" "/out:$package" $meta $source;if($LASTEXITCODE){throw 'Legacy compile failed'}
- $p=Start-Process $package -ArgumentList "--test-install `"$app`"" -PassThru -Wait;if($p.ExitCode -or !(Test-Path $key) -or (Get-FileHash "$app/Highlight-Uninstall.exe").Hash -ne (Get-FileHash $package).Hash){throw 'Legacy registration failed'}
-}finally{if((Split-Path $scratch -Parent) -ne $root -or (Split-Path $scratch -Leaf) -ne 'build'){throw 'Unexpected cleanup path'};[IO.File]::Delete($package);[IO.File]::Delete($meta);[IO.Directory]::Delete($scratch)}
-$draft=Join-Path $root 'old drafts';[void][IO.Directory]::CreateDirectory($draft);$value=if($Disabled){''}else{$draft};[IO.File]::WriteAllBytes("$app/settings/draft-folder.bin",[Text.Encoding]::Unicode.GetBytes($value));[IO.File]::WriteAllText("$app/settings/dimming.txt",'37');$helper=Join-Path $repo 'target/acceptance-evidence/3.3/legacy-fixture';[void][IO.Directory]::CreateDirectory($helper)
-$module=Join-Path $repo 'src/platform/windows/drafts.rs';if((git -C $repo hash-object $module) -ne 'f3d300db66b3a00738cdc4a4bd6d06c09b2cfb7f'){throw 'Obtain the historic drafts.rs from 29cf8d8'};[IO.File]::Copy($module,"$helper/drafts.rs",$true);[IO.File]::Copy("$PSScriptRoot/fixtures/legacy_draft_fixture.rs","$helper/main.rs",$true)
-& rustc --edition=2024 -A dead_code -C debuginfo=0 -o "$helper/fixture.exe" "$helper/main.rs";if($LASTEXITCODE){throw 'Compile legacy fixture'};& "$helper/fixture.exe" create $root;if($LASTEXITCODE){throw 'Create original legacy BMP/receipt'};Write-Output $root
+#requires -PSEdition Core
+#requires -Version 7.2
+# Synthetic alpha.7 state; neither placeholder executable is runnable.
+[CmdletBinding()]param([Parameter(Mandatory)][guid]$Id, [switch]$Disabled, [switch]$VerifyOnly)
+$ErrorActionPreference = 'Stop'
+$token = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+if ($token.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Expected ordinary token' }
+$temp = [IO.Path]::GetFullPath($env:TEMP)
+if ($temp -notmatch '^[A-Za-z]:\\' -or [IO.DriveInfo]::new([IO.Path]::GetPathRoot($temp)).DriveFormat -ne 'NTFS') { throw 'Expected local NTFS TEMP' }
+$idN = $Id.ToString('N'); $root = Join-Path $temp "Highlight-Setup-Test-$idN"
+$key = "HKCU:\Software\Highlight.Setup.Tests\$idN"
+$app = Join-Path $root 'App path'; $db = Join-Path $app 'settings'; $draft = Join-Path $root 'old drafts'
+$stem = "Highlight-$idN-00000000"; $image = Join-Path $draft "$stem.bmp"; $receipt = Join-Path $db "$stem.receipt"
+# No historical source, compiler outputs or subprocesses. Read identity and digest from one handle.
+if (-not ('HighlightFixtureNtfs' -as [type])) {
+ Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Microsoft.Win32.SafeHandles;
+public static class HighlightFixtureNtfs {
+ [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr sa,uint disposition,uint flags,IntPtr template);
+ [DllImport("kernel32.dll", SetLastError=true)] static extern bool DeviceIoControl(SafeFileHandle h,uint code,IntPtr input,uint size,[Out] byte[] data,uint length,out uint count,IntPtr overlap);
+ [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetFileInformationByHandle(SafeFileHandle h,[Out] uint[] info);
+ static string Hex(byte[] b,int n) { return BitConverter.ToString(b,0,n).Replace("-","").ToLowerInvariant(); }
+ public static string Record(string path,bool dir,bool objectId,bool create) {
+  using(var h=CreateFileW(path, dir ? (create ? 0x180u : 0x80u) : 0x80000000u,1,IntPtr.Zero,3,0x02200000,IntPtr.Zero)) {
+   var i=new uint[13]; if(h.IsInvalid || !GetFileInformationByHandle(h,i)) throw new Win32Exception(Marshal.GetLastWin32Error());
+   if((i[0]&0x410)!=(dir?0x10:0) || (!dir && i[10]!=1)) throw new IOException("Unexpected fixture object");
+   string prefix="";
+   if(objectId) { var b=new byte[64]; uint n; if(!DeviceIoControl(h,create?0x900c0u:0x9009cu,IntPtr.Zero,0,b,64,out n,IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error()); if(n!=64) throw new IOException("Short object ID"); prefix=Hex(b,16); }
+   if(dir) return prefix;
+   using(var f=new FileStream(h,FileAccess.Read)) using(var sha=SHA256.Create()) return prefix+i[7].ToString("x8")+i[11].ToString("x8")+i[12].ToString("x8")+Hex(sha.ComputeHash(f),32);
+  }
+ }
+}
+'@
+}
+function Assert-Directory($path) {
+ for ($d = [IO.DirectoryInfo]::new($path); $null -ne $d; $d = $d.Parent) {
+  if (!$d.Exists -or ($d.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Unsafe directory: $d" }
+ }
+}
+function Draft-Record([bool]$create) {
+ [HighlightFixtureNtfs]::Record($draft,$true,$true,$create) + [HighlightFixtureNtfs]::Record($image,$false,$true,$create)
+}
+# Top-down BGRA32, opaque white with black one-pixel guides and the letters HI.
+function New-ReferenceBmp {
+ $w=1024; $h=512; $bytes=[byte[]]::new(54+4*$w*$h)
+ $bytes[0]=66; $bytes[1]=77
+ foreach($pair in @(@(2,$bytes.Length),@(10,54),@(14,40),@(18,$w),@(22,(-$h)),@(34,(4*$w*$h)))) { [BitConverter]::GetBytes([int]$pair[1]).CopyTo($bytes,$pair[0]) }
+ $bytes[26]=1; $bytes[28]=32; $white=[byte[]](255,255,255,255); $white.CopyTo($bytes,54); for($n=4;$n -lt $bytes.Length-54;$n*=2){[Array]::Copy($bytes,54,$bytes,54+$n,[Math]::Min($n,$bytes.Length-54-$n))}
+ function Ink($x,$y) { $i=54+4*($x+$w*$y); $bytes[$i]=$bytes[$i+1]=$bytes[$i+2]=0 }
+ for($x=16;$x -lt 1008;$x++){ Ink $x 32; Ink $x 479 }
+ for($y=32;$y -le 479;$y++){ Ink 16 $y; Ink 1007 $y }
+ for($i=0;$i -lt 384;$i++){ Ink (560+$i) (64+$i) }
+ $rows='10001011111','10001000100','10001000100','11111000100','10001000100','10001000100','10001011111'
+ for($y=0;$y -lt 7;$y++){for($x=0;$x -lt 11;$x++){if($rows[$y][$x] -eq '1'){for($j=0;$j -lt 18;$j++){for($k=0;$k -lt 18;$k++){ Ink (128+18*$x+$k) (180+18*$y+$j) }}}}}
+ return ,$bytes
+}
+Assert-Directory $temp
+if ($VerifyOnly) {
+ Assert-Directory $db; Assert-Directory $draft
+ if (([IO.File]::GetAttributes($receipt) -band [IO.FileAttributes]::ReparsePoint) -or [IO.FileInfo]::new($receipt).Length -ne 152 -or [IO.File]::ReadAllText($receipt) -cne (Draft-Record $false)) { throw 'Draft ownership changed' }
+ if ((Get-FileHash -LiteralPath $image).Hash -ne 'EF709CC1FA66073E52892B2506AF6F97B32140422B2B72A8AD2AD29240493BB0') { throw 'Unexpected reference pixels or BMP header' }
+ return
+}
+if ((Test-Path -LiteralPath $root) -or (Test-Path -LiteralPath $key)) { throw 'Existing fixture' }
+foreach ($dir in $root,$app,$db,$draft) { $null = New-Item -Path $dir -ItemType Directory; Assert-Directory $dir }
+$names = 'highlight.exe','LICENSE.md','Highlight-Uninstall.exe'
+$values = @{DisplayVersion='0.1.0-alpha.7'; DisplayName='Highlight'; InstallLocation=$app; DisplayIcon="$app\highlight.exe"; UninstallString=('"'+$app+'\Highlight-Uninstall.exe"')}
+for ($i=0; $i -lt $names.Length; $i++) {
+ $file = Join-Path $app $names[$i]; [IO.File]::WriteAllText($file,"Synthetic legacy payload: $($names[$i])")
+ $values["Owned$i"] = [HighlightFixtureNtfs]::Record($file,$false,$false,$false)
+}
+$value = if ($Disabled) { '' } else { $draft }
+[IO.File]::WriteAllBytes("$db\draft-folder.bin",[Text.Encoding]::Unicode.GetBytes($value))
+[IO.File]::WriteAllText("$db\dimming.txt",'37')
+[IO.File]::WriteAllBytes($image,(New-ReferenceBmp))
+[IO.File]::WriteAllText($receipt,(Draft-Record $true),[Text.Encoding]::ASCII)
+$namespace = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Highlight.Setup.Tests'); $namespace.Dispose()
+$null = New-Item -Path $key
+foreach ($entry in $values.GetEnumerator()) { $null = New-ItemProperty -LiteralPath $key -Name $entry.Key -PropertyType String -Value $entry.Value }
+Write-Output $root

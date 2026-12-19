@@ -1,0 +1,122 @@
+/* Лист 3.6.1. Базовые токены, шрифт, меню, кнопки и сетка — из 3.4-r3. */
+#atlas { width:min(1248px,100%); padding:24px; }
+#atlas header { margin-bottom:16px }
+#atlas h1 { font-size:30px; margin:4px 0 }
+#atlas nav, #atlas .filters { display:flex; gap:8px 16px; flex-wrap:wrap; align-items:center }
+#atlas select { font:inherit; padding:4px; border:1px solid #9aaabf; border-radius:5px }
+#atlas .filters { margin:14px 0; font-size:14px }
+#atlas .pair { display:flex; flex-wrap:wrap; gap:12px; justify-content:center; align-items:flex-start }
+#atlas article { margin:0 0 14px; break-inside:avoid; overflow-x:auto; padding-bottom:2px }
+#atlas article>h2 { font-size:15px; margin:0 0 6px; color:#233853 }
+#atlas article>h2 a { font:600 12px 'Segoe UI'; text-decoration:none; margin-right:10px }
+#atlas .frame { padding:12px; border-radius:10px; flex:none; position:relative }
+#atlas .frame.dark { color-scheme:dark }
+#atlas .frame .theme-title { margin-bottom:6px; font-size:12px }
+#atlas .scene { position:relative; isolation:isolate; overflow:hidden; border-radius:6px; background:#f5f2ec }
+#atlas .paper { position:absolute; inset:0; overflow:hidden; color:#22334a; background:linear-gradient(110deg,#f7f5ed,#fff); padding:22px; font-size:14px }
+#atlas .night .paper { color:#e8edf7; background:#192337 }
+#atlas .paper:after { content:''; position:absolute; inset:0; background:rgb(0 0 0 / var(--veil)); pointer-events:none }
+#atlas .source-square { position:absolute; left:112px; top:68px; width:28px; height:28px; border-radius:4px }
+#atlas .scene:has(.eyedrop) .source-square { cursor:crosshair }
+#atlas .eyedrop:focus-visible { outline:2px solid var(--focus); outline-offset:-2px }
+#atlas .document { position:absolute; inset:50% auto auto 50%; transform:translate(-50%,-50%); width:310px; text-align:left }
+#atlas .shallow .document { display:none }
+#atlas .shallow .paper { background-image:repeating-linear-gradient(0deg,transparent 0 23px,#8899ac30 23px 24px) }
+#atlas .shallow:not(.night) .paper { background-color:#f6f5ef }
+#atlas .document b { font-size:22px; font-weight:600 }
+#atlas .document p { border-bottom:1px solid #8597a94d; padding:6px 0; display:flex; justify-content:space-between }
+#atlas .ink { position:absolute; width:320px; height:150px; top:50%; left:50%; transform:translate(-50%,-50%); pointer-events:none }
+#atlas .scene .toolbar { width:max-content; max-width:none; position:absolute; gap:4px; overflow:visible; margin:0; padding:4px }
+#atlas .tool { position:relative }
+#atlas .compact .tool { width:32px; height:32px; flex-basis:32px }
+#atlas .scene .popup { position:absolute; margin:0 }
+#atlas .scene .menu { width:218px }
+#atlas .scene .shape { width:260px }
+#atlas .scene .palette { width:202px; padding:8px }
+#atlas .sample.selected .chip:after { text-shadow:0 0 2px #000,0 1px 3px black }
+#atlas .sample:first-child.selected .chip:after { color:var(--card); text-shadow:none }
+#atlas .value { display:grid; place-items:center; width:24px; height:24px }
+#atlas .value .chip { border-color:var(--muted) }
+#atlas .line { display:block; width:20px; background:currentColor; border-radius:8px }
+#atlas .row .line { width:49px }
+#atlas .off:before { content:''; position:absolute; width:24px; height:2px; background:currentColor; border-radius:1px; transform:rotate(45deg); box-shadow:0 1px var(--card) }
+#atlas .tip { padding:6px 10px; font:12px/16px 'Segoe UI'; border-radius:5px; width:max-content; pointer-events:none; text-align:center }
+#atlas .eyedrop { width:min(304px,calc(100% - 8px)); padding:10px; font-size:14px }
+#atlas .dimmer { width:250px; padding:12px; font:13px/20px 'Segoe UI' }
+#atlas .level { display:flex; justify-content:space-between; font-variant-numeric:tabular-nums }
+#atlas .track { position:relative; height:32px; margin-top:8px; border-radius:5px; cursor:pointer; touch-action:none }
+#atlas .rail { position:absolute; top:14px; height:4px; left:16px; right:16px; background:var(--muted); border-radius:4px }
+#atlas .rail:before { content:''; display:block; height:100%; width:var(--p); border-radius:4px; background:var(--accent) }
+#atlas .knob { position:absolute; width:20px; height:20px; left:var(--p); top:50%; transform:translate(-50%,-50%); border-radius:50%; background:var(--accent); border:4px solid var(--card); box-shadow:0 0 0 1px var(--muted) }
+#atlas .track.hover .knob, #atlas .track:hover .knob { border-width:3px }
+#atlas .track.pressed .knob, #atlas .track:active .knob { border-width:5px }
+#atlas .track:focus-visible, #atlas .tick:focus-visible { outline:2px solid var(--focus); outline-offset:-2px }
+#atlas .selected:is(.hover,:hover) { background:color-mix(in srgb,var(--picked),var(--ink) 8%) }
+#atlas :is(button,.tick):is(.pressed,:active) { background:var(--pressed) }
+#atlas button:disabled { opacity:.46; cursor:default; background:transparent }
+#atlas .caption-bar { padding-right:0 }
+#atlas .title-actions { display:flex }
+#atlas .caption-key { border-color:transparent; display:grid; place-items:center; width:46px; height:32px; border-radius:0; padding:0 }
+#atlas .caption-key:last-child:is(.hover,:hover) { color:white; background:#c42b1c }
+#atlas .caption-key:last-child:is(.pressed,:active) { color:white; background:#a12016 }
+#atlas .caption-key svg { width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.5; stroke-linecap:round; stroke-linejoin:round }
+#atlas .window { position:relative; container-type:inline-size }
+#atlas .window .content { overflow-y:auto; max-height:var(--limit,none) }
+#atlas .window .footer { position:relative }
+#atlas .footer .tip { position:absolute; right:52px; top:50%; transform:translateY(-50%); margin:0 }
+#atlas .actions { flex-wrap:wrap }
+@container (max-width:440px) {
+  #atlas .folder { grid-template-columns:24px minmax(0,1fr) }
+  #atlas .folder .actions { grid-column:1/-1; justify-content:flex-end }
+}
+#atlas .capture { margin-top:12px }
+#atlas .capture .card, #atlas .message { padding:12px }
+#atlas .tick { display:flex; gap:10px; align-items:flex-start; font:14px/20px 'Segoe UI'; border-radius:4px; padding:4px; cursor:pointer }
+#atlas .tick:is(:hover,.hover) { background:var(--hover) }
+#atlas .tick[aria-checked=mixed] i { background:var(--accent); border-color:var(--accent) }
+#atlas .tick[aria-checked=mixed] i:before { content:''; width:10px; height:2px; background:var(--card) }
+#atlas .warning { margin:8px 4px 4px; padding:10px 12px; background:#fff4ce; border-radius:5px; display:flex; align-items:center; gap:12px }
+#atlas .dark .warning { background:#483c22 }
+#atlas .warning p { margin:0; color:var(--ink); font:13px/18px 'Segoe UI' }
+#atlas .warning .button { flex:none; background:var(--card) }
+#atlas .warning .button:is(:hover,.hover) { background:var(--hover) }
+#atlas .warning .button:is(:active,.pressed) { background:var(--pressed) }
+@container (max-width:440px) { #atlas .warning { flex-direction:column; align-items:flex-start; gap:8px } }
+#atlas .overview { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,546px),1fr)); gap:8px 18px }
+#atlas .overview article { margin:0 0 12px; min-width:0 }
+#atlas .overview .frame { width:max-content; min-width:100%; display:grid; justify-items:center }
+#atlas .overview .theme-title { justify-self:start }
+#atlas .overview h2 a { font-size:15px }
+#atlas nav.sections { gap:6px; margin:8px 0 20px }
+#atlas .sections a { background:white; padding:5px 10px; border-radius:6px; text-decoration:none; font-size:14px }
+#atlas .sections a:hover { background:#dae8fb }
+#atlas .sections [aria-current=page] { color:white; background:#005a9e }
+#atlas .scene :is(.menu,.dimmer,.tip) { max-width:calc(100% - 8px) }
+#atlas .scene .menu .row[data-key^=more-] { white-space:normal; height:auto; text-align:left }
+#atlas .scene .menu .value { flex:none; position:relative }
+#atlas .tick i { display:grid; place-items:center; flex:none; width:20px; height:20px; border-radius:4px; border:1px solid var(--muted) }
+#atlas .tick[aria-checked=true] i { background:var(--accent); border-color:var(--accent); color:var(--card) }
+#atlas .tick[aria-checked=true] i:before { content:'✓'; font:bold 14px/18px 'Segoe UI' }
+#atlas .capture .card>p { margin:2px 4px 0 34px; color:var(--muted); font-size:12px }
+#atlas .message { width:100%; font-size:14px; overflow-wrap:anywhere }
+#atlas .message p { margin-top:4px; color:var(--muted); font-size:13px }
+#atlas .message .actions { margin-top:12px; justify-content:flex-end }
+#atlas .content>.message { margin-top:8px }
+#atlas .confirm-demo { margin:0; overflow-wrap:anywhere }
+#atlas .traybar { margin-left:auto }
+#atlas .references { display:grid; grid-template-columns:minmax(0,1fr) minmax(546px,1fr); gap:14px; align-items:start }
+#atlas .references figure { padding:16px; background:white; border:1px solid #c5d0df; border-radius:10px }
+#atlas .references img { display:block; width:100%; margin-bottom:16px; border-radius:4px }
+#atlas .references figure p { margin-top:8px; color:#41546a; font-size:14px }
+#atlas .references .frame { justify-self:start }
+#atlas .notes { padding:12px 0; font-size:13px; color:#41546a }
+#atlas table { border-collapse:collapse; width:100%; font-size:14px; text-align:left }
+#atlas td,#atlas th { padding:6px 10px; border-bottom:1px solid #c5d0df }
+#atlas tbody tr:hover { background:white }
+@media(max-width:1020px) { #atlas .references { grid-template-columns:1fr; overflow:auto } }
+@media(max-width:640px) { #atlas { padding:12px } #atlas .pair { justify-content:flex-start } }
+@media(forced-colors:active) {
+  #atlas .chip, #atlas .ink, #atlas .paper { forced-color-adjust:none }
+  #atlas .track, #atlas .knob, #atlas .rail, #atlas .line, #atlas .selected.tool:after { forced-color-adjust:none; --accent:Highlight; --muted:CanvasText; --card:Canvas; color:CanvasText; --focus:CanvasText }
+  #atlas .selected { border-color:Highlight }
+}

@@ -1966,8 +1966,17 @@ checksum = "dfa686283ad6dd069f105e5ab091b04c62850d3e4cf5d67debad1933f55023df"
 name = "highlight"
 version = "0.1.0-alpha.7"
 dependencies = [
+ "embed-resource",
+ "flate2",
  "gpui",
+ "image",
+ "lyon_tessellation",
+ "png 0.18.1",
+ "raw-window-handle",
+ "resvg",
+ "sha2 0.10.9",
  "windows",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 

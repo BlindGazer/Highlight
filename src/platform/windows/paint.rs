@@ -1,27 +1,37 @@
 #[path = "renderer.rs"]
 mod renderer;
 
+// Test-only bridge to compare the existing software rasterizer with GPUI paths.
+#[cfg(test)]
+pub(crate) fn render_comparison_layer(
+    pixels: &mut [u32],
+    width: usize,
+    height: usize,
+    marks: &[crate::core::Mark],
+) -> std::io::Result<()> {
+    renderer::render(pixels, width, height, marks)
+}
+
 use super::STATE;
-use crate::core::{Geometry, Mark, Outline, Point, Style};
 use std::{fmt, io, mem::size_of, ptr, slice};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT, SIZE},
     Graphics::Gdi::*,
-    UI::WindowsAndMessaging::{GetClientRect, GetWindowTextW, ULW_ALPHA, UpdateLayeredWindow},
+    UI::WindowsAndMessaging::{GetClientRect, ULW_ALPHA, UpdateLayeredWindow},
 };
 
 /// Validate the paint region. The drawing window gets its pixels from the
 /// layered upload, not from its paint DC.
-pub(super) unsafe fn window(hwnd: HWND, input: HWND, marks: HWND, tip: HWND) {
+pub(super) unsafe fn window(hwnd: HWND, black_background: bool) {
     // SAFETY: hwnd is the live WM_PAINT window. BeginPaint is always paired with
     // EndPaint; the caller handles layered upload and recovery.
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let dc = BeginPaint(hwnd, &mut ps);
-        if hwnd != marks && !dc.is_null() {
+        if black_background && !dc.is_null() {
             let mut rect = RECT::default();
             if GetClientRect(hwnd, &mut rect) != 0 {
-                paint_background(dc, hwnd, input, tip, &rect);
+                FillRect(dc, &rect, GetStockObject(BLACK_BRUSH));
             }
         }
         EndPaint(hwnd, &ps);
@@ -36,16 +46,25 @@ pub(super) struct Frame {
     pub height: u32,
     pub pixels: Vec<u32>,
 }
-// Called only for an explicit Escape with marks and a configured folder. The
-// platform capture policy removes input and UI; veil and marks remain visible.
+// For diagnostic capture, the caller selected controls using this exact crop.
+pub(super) fn checked_capture_area(current: RECT, expected: Option<RECT>) -> io::Result<RECT> {
+    let edges = |r: RECT| (r.left, r.top, r.right, r.bottom);
+    if expected.is_some_and(|area| edges(area) != edges(current)) {
+        return Err(io::Error::other("Область разметки изменилась до захвата кадра"));
+    }
+    Ok(current)
+}
+
+// Called by the draft and camera commands, never from paint processing.
 #[cfg(not(test))]
-pub(super) fn capture_frame(input: HWND) -> io::Result<Frame> {
+pub(super) fn capture_frame(input: HWND, expected: Option<RECT>) -> io::Result<Frame> {
     unsafe {
         let mut r = RECT::default();
         checked_window_call(
             windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(input, &mut r),
             "GetWindowRect",
         )?;
+        let r = checked_capture_area(r, expected)?;
         let (w, h) = (r.right - r.left, r.bottom - r.top);
         let mut surface = Surface::new(w, h)?;
         let screen = GetDC(std::ptr::null_mut());
@@ -79,7 +98,7 @@ pub(super) fn capture_frame(input: HWND) -> io::Result<Frame> {
 #[cfg(test)]
 thread_local! {pub(super) static TEST_FRAME:std::cell::RefCell<Option<Frame>>=const{std::cell::RefCell::new(None)};}
 #[cfg(test)]
-pub(super) fn capture_frame(_: HWND) -> io::Result<Frame> {
+pub(super) fn capture_frame(_: HWND, _: Option<RECT>) -> io::Result<Frame> {
     TEST_FRAME
         .take()
         .ok_or_else(|| io::Error::other("Захват рабочего стола отключён в тестах"))
@@ -96,6 +115,8 @@ pub(super) unsafe fn refresh_marks(hwnd: HWND) -> io::Result<()> {
             return Ok(());
         }
         let mut surface = Surface::new(width, height)?;
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+        let scale = if dpi == 0 { 1. } else { f64::from(dpi) / 96. };
         STATE.with_borrow(|state| {
             // Fresh Surface storage is already initialized to transparent black.
             renderer::render_cleared(
@@ -103,6 +124,7 @@ pub(super) unsafe fn refresh_marks(hwnd: HWND) -> io::Result<()> {
                 width as usize,
                 height as usize,
                 state.drawing.marks(),
+                scale,
             )
         })?;
 
@@ -127,114 +149,6 @@ pub(super) unsafe fn refresh_marks(hwnd: HWND) -> io::Result<()> {
             ULW_ALPHA,
         );
         checked_window_call(uploaded, "UpdateLayeredWindow")
-    }
-}
-
-pub(super) fn sample_background(light_apps: bool) -> [u32; 2] {
-    // Neutral cells bracket the fill without competing with automatic ink.
-    if light_apps {
-        [0x00ef_efef, 0x00ce_cece]
-    } else {
-        [0x002b_2b2b, 0x004d_4d4d]
-    }
-}
-
-/// Use the system text/window pair for the sample only. The color swatch and
-/// new marks still use the actual selected ink.
-pub(super) fn contrast_sample(mut style: Style, text: u32, window: u32) -> (Style, [u32; 2]) {
-    let [r, g, b, _] = text.to_le_bytes();
-    style.rgb = [r, g, b];
-    (style, [window; 2])
-}
-
-/// Draw a compact figure sample with two COLORREF backgrounds. The caller
-/// supplies the live paint DC and sample bounds.
-pub(super) unsafe fn shape_sample(
-    dc: HDC,
-    area: RECT,
-    mut style: Style,
-    background: [u32; 2],
-) -> io::Result<bool> {
-    let (width, height) = (area.right - area.left, area.bottom - area.top);
-    if width < 9 || height < 9 {
-        return Ok(false);
-    }
-    let mut source = Surface::new(width, height)?;
-    style.width = std::num::NonZeroU8::new(2).unwrap();
-    let sample = Mark {
-        style,
-        geometry: Geometry::Outline {
-            shape: Outline::Rectangle,
-            anchor: Point { x: 2, y: 2 },
-            end: Point {
-                x: width - 3,
-                y: height - 3,
-            },
-        },
-    };
-    renderer::render_cleared(source.pixels(), width as usize, height as usize, [&sample])?;
-    let brushes = [
-        SampleBrush::new(background[0])?,
-        SampleBrush::new(background[1])?,
-    ];
-    // SAFETY: The target paint DC and brushes are live. The source DIB is
-    // distinct and has no outstanding CPU slice.
-    unsafe {
-        for y in (area.top..area.bottom).step_by(4) {
-            for x in (area.left..area.right).step_by(4) {
-                let cell = RECT {
-                    left: x,
-                    top: y,
-                    right: (x + 4).min(area.right),
-                    bottom: (y + 4).min(area.bottom),
-                };
-                let parity = ((x - area.left) / 4 + (y - area.top) / 4) & 1;
-                checked_window_call(FillRect(dc, &cell, brushes[parity as usize].0), "FillRect")?;
-            }
-        }
-        checked_window_call(
-            GdiAlphaBlend(
-                dc,
-                area.left,
-                area.top,
-                width,
-                height,
-                source.dc,
-                0,
-                0,
-                width,
-                height,
-                BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                },
-            ),
-            "GdiAlphaBlend",
-        )?;
-    }
-    Ok(true)
-}
-
-struct SampleBrush(HBRUSH);
-
-impl SampleBrush {
-    fn new(color: u32) -> io::Result<Self> {
-        // SAFETY: color is a COLORREF; the returned brush is owned by this guard.
-        let handle = unsafe { CreateSolidBrush(color) };
-        if handle.is_null() {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(Self(handle))
-        }
-    }
-}
-
-impl Drop for SampleBrush {
-    fn drop(&mut self) {
-        // SAFETY: FillRect borrows this brush without selecting it into a DC.
-        unsafe { DeleteObject(self.0) };
     }
 }
 
@@ -350,112 +264,6 @@ impl Drop for Surface {
             if !self.bitmap.is_null() {
                 DeleteObject(self.bitmap);
             }
-        }
-    }
-}
-
-#[cfg(test)]
-pub(super) unsafe fn check_theme_pixels(panel: HWND, tip: HWND, button: HWND) {
-    unsafe {
-        let screen = GetDC(panel);
-        let dc = CreateCompatibleDC(screen);
-        let bitmap = CreateCompatibleBitmap(screen, 32, 32);
-        let old = SelectObject(dc, bitmap);
-        ReleaseDC(panel, screen);
-        let area = RECT {
-            left: 0,
-            top: 0,
-            right: 32,
-            bottom: 32,
-        };
-        for light in [true, false] {
-            super::panel_theme::test_light(Some(light));
-            let palette = super::panel_theme::current();
-            for hwnd in [panel, tip] {
-                SetPixel(dc, 0, 0, 0xff00ff);
-                paint_background(dc, hwnd, std::ptr::null_mut(), tip, &area);
-                assert_eq!(GetPixel(dc, 0, 0), palette.surface);
-            }
-            super::STATE.with_borrow_mut(|s| s.hover.0 = 11);
-            for (state, color) in [
-                (0, palette.hover),
-                (windows_sys::Win32::UI::Controls::ODS_SELECTED, palette.text),
-            ] {
-                let item = windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT {
-                    CtlID: 11,
-                    itemState: state,
-                    hDC: dc,
-                    hwndItem: button,
-                    rcItem: area,
-                    ..Default::default()
-                };
-                assert!(super::panel::draw_button((&item as *const _) as isize));
-                assert_eq!(GetPixel(dc, 1, 1), color);
-            }
-        }
-        let contrast = super::panel_theme::Palette {
-            surface: 0,
-            text: 0xffffff,
-            hover: 0,
-            accent: 0xffff,
-        };
-        super::panel_theme::test_palette(Some(contrast));
-        for (hover, edge) in [
-            (0, contrast.surface),
-            (11, contrast.text),
-            (0, contrast.surface),
-        ] {
-            super::STATE.with_borrow_mut(|s| s.hover.0 = hover);
-            let item = windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT {
-                CtlID: 11,
-                hDC: dc,
-                hwndItem: button,
-                rcItem: area,
-                ..Default::default()
-            };
-            assert!(super::panel::draw_button((&item as *const _) as isize));
-            assert_eq!(GetPixel(dc, 2, 2), edge);
-        }
-        super::panel_theme::test_light(None);
-        super::STATE.with_borrow_mut(|s| s.hover = (0, None));
-        SelectObject(dc, old);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
-    }
-}
-
-unsafe fn paint_background(dc: HDC, hwnd: HWND, input: HWND, tip: HWND, area: &RECT) {
-    // SAFETY: The paint DC and area are valid for this call. Stock and system
-    // objects are borrowed. The tooltip text is retrieved into a local buffer.
-    unsafe {
-        if hwnd == input {
-            FillRect(dc, area, GetStockObject(BLACK_BRUSH));
-        } else if hwnd == tip {
-            let theme = super::panel_theme::current();
-            SetDCBrushColor(dc, theme.surface);
-            FillRect(dc, area, GetStockObject(DC_BRUSH));
-            let mut text = [0; 256];
-            let len = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
-            if len > 0 {
-                let old_font = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-                SetTextColor(dc, theme.text);
-                SetBkMode(dc, TRANSPARENT as i32);
-                let mut bounds = *area;
-                DrawTextW(
-                    dc,
-                    text.as_ptr(),
-                    len,
-                    &mut bounds,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-                );
-                if !old_font.is_null() {
-                    SelectObject(dc, old_font);
-                }
-            }
-        } else {
-            // Native children paint all toolbar controls, including the camera.
-            SetDCBrushColor(dc, super::panel_theme::current().surface);
-            FillRect(dc, area, GetStockObject(DC_BRUSH));
         }
     }
 }
@@ -604,7 +412,7 @@ mod tests {
                         },
                     };
                     source.pixels().fill(0);
-                    renderer::render_cleared(source.pixels(), WIDTH, HEIGHT, [&mark]).unwrap();
+                    renderer::render_cleared(source.pixels(), WIDTH, HEIGHT, [&mark], 1.).unwrap();
                     for (i, pixel) in destination.pixels().iter_mut().enumerate() {
                         let gray = background(i % WIDTH, i / WIDTH);
                         *pixel = u32::from_le_bytes([gray, gray, gray, 255]);
@@ -657,113 +465,6 @@ mod tests {
     }
 
     #[test]
-    fn automatic_dashed_outline_contrasts_with_both_theme_cells() {
-        let luminance = |pixel: u32| {
-            let [b, g, r, _] = pixel.to_le_bytes();
-            let linear = |value: u8| {
-                let srgb = f64::from(value) / 255.0;
-                if srgb <= 0.04045 {
-                    srgb / 12.92
-                } else {
-                    ((srgb + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
-        };
-        let mut target = Surface::new(22, 18).unwrap();
-        let area = RECT {
-            left: 0,
-            top: 0,
-            right: 22,
-            bottom: 18,
-        };
-        for light in [false, true] {
-            let style = Style {
-                rgb: crate::core::InkSelection::Automatic.rgb(light),
-                shape: ShapeStyle {
-                    contour: ShapeContour::Dashed,
-                    fill: ShapeFill::None,
-                },
-                ..Style::default()
-            };
-            let background = sample_background(light);
-            // SAFETY: The test owns the live target DC and flushes before reading its DIB.
-            unsafe {
-                assert!(shape_sample(target.dc, area, style, background).unwrap());
-                assert_ne!(GdiFlush(), 0);
-            }
-            let pixels = target.pixels();
-            // The first top dash crosses the boundary at x=4. Its centerline
-            // (y=2) is fully covered; y=0 samples untouched cells above it.
-            for (cell, x) in [3, 5].into_iter().enumerate() {
-                assert_eq!(pixels[x] & 0x00ff_ffff, background[cell]);
-                let (a, b) = (luminance(pixels[x]), luminance(pixels[2 * 22 + x]));
-                let contrast = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-                assert!(contrast >= 3.0, "light={light}, cell={cell}: {contrast}");
-            }
-        }
-    }
-
-    #[test]
-    fn high_contrast_sample_uses_system_ink_when_selected_ink_matches_background() {
-        let mut target = Surface::new(22, 18).unwrap();
-        let area = RECT {
-            left: 0,
-            top: 0,
-            right: 22,
-            bottom: 18,
-        };
-        // Use both polarities and a non-gray COLORREF to cover channel order.
-        for (window, text, text_pixel) in [
-            (0_u32, 0x00ff_ffff, 0x00ff_ffff),
-            (0x00ff_ffff, 0x0000_1840, 0x0040_1800),
-        ] {
-            let [r, g, b, _] = window.to_le_bytes();
-            for contour in [ShapeContour::Solid, ShapeContour::Dashed] {
-                for fill in [ShapeFill::None, ShapeFill::Translucent, ShapeFill::Solid] {
-                    let selected = Style {
-                        rgb: [r, g, b],
-                        shape: ShapeStyle { contour, fill },
-                        ..Style::default()
-                    };
-                    let (sample, background) = contrast_sample(selected, text, window);
-                    assert_eq!(sample.shape, selected.shape);
-                    // SAFETY: The test owns the destination DIB and flushes before CPU reads.
-                    unsafe {
-                        assert!(shape_sample(target.dc, area, sample, background).unwrap());
-                        assert_ne!(GdiFlush(), 0);
-                    }
-                    let pixels = target.pixels();
-                    let rgb = |index: usize| pixels[index] & 0x00ff_ffff;
-                    assert_eq!(rgb(0), window);
-                    // The point above the first top dash is outside the fill.
-                    let edge = rgb(22 + 5);
-                    assert_ne!(edge, window);
-                    if fill == ShapeFill::None {
-                        // The centerline is fully covered, without edge antialiasing.
-                        let centerline = rgb(2 * 22 + 5);
-                        if contour == ShapeContour::Solid {
-                            assert_eq!(centerline, text_pixel);
-                        } else {
-                            assert_ne!(centerline, window);
-                            assert_ne!(centerline, text_pixel);
-                        }
-                    }
-                    let center = rgb(9 * 22 + 11);
-                    match fill {
-                        ShapeFill::None => assert_eq!(center, window),
-                        ShapeFill::Solid => assert_eq!(center, text_pixel),
-                        ShapeFill::Translucent => {
-                            assert_ne!(center, window);
-                            assert_ne!(center, text_pixel);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
     fn capture_crop_composes_known_document_veil_and_ink_offscreen() {
         use crate::core::{Geometry, Mark, Point, Style};
         let mut scene = Surface::new(9, 7).unwrap();
@@ -778,7 +479,7 @@ mod tests {
             },
             geometry: Geometry::Stroke(vec![Point { x: 4, y: 3 }]),
         };
-        renderer::render_cleared(ink.pixels(), 9, 7, [&mark]).unwrap();
+        renderer::render_cleared(ink.pixels(), 9, 7, [&mark], 1.).unwrap();
         veil.pixels().fill(0xff000000);
         for (level, bg) in [(0, 0xc08040), (25, 0x916030), (60, 0x4d331a)] {
             scene.pixels().fill(0xffbbaadd);
@@ -824,97 +525,6 @@ mod tests {
     }
 
     #[test]
-    fn button_sample_changes_with_style_without_touching_pixels_outside_bounds() {
-        let mut target = Surface::new(35, 32).unwrap();
-        // SAFETY: The test owns the live target DC. An undersized sample must
-        // exit without issuing any GDI writes.
-        unsafe {
-            let tiny = RECT {
-                left: 3,
-                top: 5,
-                right: 11,
-                bottom: 13,
-            };
-            assert!(
-                !shape_sample(target.dc, tiny, Style::default(), sample_background(true)).unwrap()
-            );
-            assert_ne!(GdiFlush(), 0);
-        }
-        assert!(target.pixels().iter().all(|&pixel| pixel == 0));
-        let area = RECT {
-            left: 3,
-            top: 5,
-            right: 25,
-            bottom: 23,
-        };
-        let mut draw = |style, light| {
-            target.pixels().fill(0);
-            // SAFETY: Only the test-owned DIB is drawn into. Flush before CPU reads.
-            unsafe {
-                assert!(shape_sample(target.dc, area, style, sample_background(light)).unwrap());
-                assert_ne!(GdiFlush(), 0);
-            }
-            for (i, &pixel) in target.pixels().iter().enumerate() {
-                if !(3..25).contains(&(i % 35)) || !(5..23).contains(&(i / 35)) {
-                    assert_eq!(pixel & 0x00ff_ffff, 0);
-                }
-            }
-            target
-                .pixels()
-                .iter()
-                .map(|p| p & 0x00ff_ffff)
-                .collect::<Vec<_>>()
-        };
-        let no_fill = Style {
-            rgb: [246, 80, 36],
-            shape: ShapeStyle {
-                contour: ShapeContour::Dashed,
-                fill: ShapeFill::None,
-            },
-            ..Style::default()
-        };
-        let solid = Style {
-            shape: ShapeStyle {
-                fill: ShapeFill::Solid,
-                ..no_fill.shape
-            },
-            ..no_fill
-        };
-        let center = 14 * 35 + 14;
-        let pixels = draw(solid, true);
-        assert_eq!(pixels[center], 0xf65024);
-        assert_eq!(draw(solid, false)[center], 0xf65024);
-        let light = draw(no_fill, true);
-        let dark = draw(no_fill, false);
-        let adjacent_cell = 17 * 35 + 14;
-        assert_eq!(light[center], 0xef_efef);
-        assert_eq!(light[adjacent_cell], 0xce_cece);
-        assert_eq!(dark[center], 0x2b_2b2b);
-        assert_eq!(dark[adjacent_cell], 0x4d_4d4d);
-        assert_ne!(
-            draw(
-                Style {
-                    shape: ShapeStyle {
-                        contour: ShapeContour::Solid,
-                        ..no_fill.shape
-                    },
-                    ..no_fill
-                },
-                true
-            ),
-            light
-        );
-        let recolored = draw(
-            Style {
-                rgb: [29, 144, 223],
-                ..solid
-            },
-            true,
-        );
-        assert_eq!(recolored[center], 0x1d90df);
-    }
-
-    #[test]
     fn surface_rejects_invalid_dimensions() {
         for (width, height) in [(0, 2), (2, 0), (-1, 2), (2, i32::MIN)] {
             let result = Surface::new(width, height);
@@ -957,17 +567,17 @@ mod tests {
         };
         let mut reference = [u32::MAX; 13 * 9];
         renderer::render(&mut reference, 13, 9, [&mark]).unwrap();
-        renderer::render_cleared(surface.pixels(), 13, 9, [&mark]).unwrap();
+        renderer::render_cleared(surface.pixels(), 13, 9, [&mark], 1.).unwrap();
         assert_eq!(surface.pixels(), &reference);
         assert_eq!(
             surface.pixels()[2 * 13 + 3].to_le_bytes(),
-            [25, 50, 100, 128]
+            [21, 42, 84, 107]
         );
         assert_eq!(surface.pixels()[6 * 13 + 3], 0);
         // SAFETY: The live DC still has this DIB selected, both coordinates
         // lie inside it, and there is no outstanding Rust borrow of the bits.
         let (top, bottom) = unsafe { (GetPixel(surface.dc, 3, 2), GetPixel(surface.dc, 3, 6)) };
-        assert_eq!(top, u32::from_le_bytes([100, 50, 25, 0]));
+        assert_eq!(top, u32::from_le_bytes([84, 42, 21, 0]));
         assert_eq!(bottom, 0);
         renderer::render(surface.pixels(), 13, 9, []).unwrap();
         assert!(surface.pixels().iter().all(|&pixel| pixel == 0));

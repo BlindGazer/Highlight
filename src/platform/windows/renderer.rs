@@ -1,4 +1,4 @@
-use crate::core::{Bounds, Brush, Geometry, Mark, Outline, Point, ShapeContour, ShapeFill};
+use crate::core::{Bounds, Geometry, Mark, Outline, Point, ShapeContour, ShapeFill};
 use std::{f64::consts::PI, io, ops::Range};
 
 /// Render onto a buffer already cleared to transparent black.
@@ -8,8 +8,9 @@ pub(super) fn render_cleared<'a>(
     width: usize,
     height: usize,
     marks: impl IntoIterator<Item = &'a Mark>,
+    scale: f64,
 ) -> io::Result<()> {
-    render_layer(pixels, width, height, marks, false)
+    render_layer(pixels, width, height, marks, false, scale)
 }
 
 /// Rebuild a test buffer, discarding pixels left by the previous render.
@@ -20,7 +21,7 @@ pub(super) fn render<'a>(
     height: usize,
     marks: impl IntoIterator<Item = &'a Mark>,
 ) -> io::Result<()> {
-    render_layer(pixels, width, height, marks, true)
+    render_layer(pixels, width, height, marks, true, 1.)
 }
 
 fn render_layer<'a>(
@@ -29,6 +30,7 @@ fn render_layer<'a>(
     height: usize,
     marks: impl IntoIterator<Item = &'a Mark>,
     clear: bool,
+    scale: f64,
 ) -> io::Result<()> {
     if width.checked_mul(height) != Some(pixels.len()) {
         return Err(io::Error::new(
@@ -49,7 +51,7 @@ fn render_layer<'a>(
 
     let mut mask = Mask::new(width, height, pixels.len())?;
     for mark in marks {
-        mask.draw(pixels, mark);
+        mask.draw(pixels, mark, scale);
     }
     Ok(())
 }
@@ -79,17 +81,12 @@ impl Mask {
         })
     }
 
-    fn draw(&mut self, pixels: &mut [u32], mark: &Mark) {
+    fn draw(&mut self, pixels: &mut [u32], mark: &Mark, scale: f64) {
         let width = f64::from(mark.style.width.get());
         let rgb = mark.style.rgb;
         match &mark.geometry {
             Geometry::Stroke(points) => {
-                let radius = width
-                    * if mark.style.brush == Brush::Marker {
-                        1.5
-                    } else {
-                        0.5
-                    };
+                let radius = width * scale / 2.;
                 match points.as_slice() {
                     [] => (),
                     [point] => self.segment((*point).into(), (*point).into(), radius),
@@ -398,7 +395,7 @@ fn mul_alpha(value: u8, alpha: u8) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::{Button, Drawing, ShapeStyle, Style, Tool};
+    use crate::core::{Brush, Button, Drawing, ShapeStyle, Style, Tool};
     use std::num::NonZeroU8;
 
     const SIZE: usize = 32;
@@ -540,7 +537,7 @@ mod tests {
 
             let edge = stroke(brush, [255; 3], 2, &[(-1, -4), (-1, 35)]);
             render(&mut pixels, SIZE, SIZE, [&edge]).unwrap();
-            assert_eq!(pixel(&pixels, 0, 16), [128; 4]);
+            assert_eq!(pixel(&pixels, 0, 16), [if brush == Brush::Pen { 128 } else { 54 }; 4]);
             assert_eq!(pixel(&pixels, 4, 16), [0; 4]);
         }
     }
@@ -587,9 +584,9 @@ mod tests {
         let blue = stroke(Brush::Marker, [0, 0, 255], 3, &[(10, 3), (10, 20)]);
         let mut pixels = [0; SIZE * SIZE];
         render(&mut pixels, SIZE, SIZE, [&red, &blue]).unwrap();
-        assert_eq!(pixel(&pixels, 5, 7), [0, 0, 128, 128]);
-        assert_eq!(pixel(&pixels, 10, 7), [128, 0, 64, 192]);
-        assert_eq!(pixel(&pixels, 10, 15), [128, 0, 0, 128]);
+        assert_eq!(pixel(&pixels, 5, 7), [0, 0, 107, 107]);
+        assert_eq!(pixel(&pixels, 10, 7), [107, 0, 62, 169]);
+        assert_eq!(pixel(&pixels, 10, 15), [107, 0, 0, 107]);
         assert_eq!(pixel(&pixels, 0, 0), [0; 4]);
         assert!(pixels.iter().all(|p| {
             let [b, g, r, a] = p.to_le_bytes();
@@ -598,7 +595,7 @@ mod tests {
     }
 
     #[test]
-    fn only_freehand_marker_triples_the_selected_width() {
+    fn marker_uses_selected_dip_width_and_does_not_change_shape_opacity() {
         let marker = stroke(Brush::Marker, [255, 255, 255], 3, &[(10, 10), (22, 10)]);
         let outline = Mark {
             style: Style {
@@ -613,8 +610,12 @@ mod tests {
         };
         let mut pixels = [0; SIZE * SIZE];
         render(&mut pixels, SIZE, SIZE, [&marker]).unwrap();
-        assert_eq!(pixel(&pixels, 16, 6)[3], 128);
-        assert_eq!(pixel(&pixels, 16, 5)[3], 0);
+        assert_eq!(pixel(&pixels, 16, 9)[3], 107);
+        assert_eq!(pixel(&pixels, 16, 8)[3], 0);
+        pixels.fill(0);
+        render_cleared(&mut pixels, SIZE, SIZE, [&marker], 2.25).unwrap();
+        assert_eq!(pixel(&pixels, 16, 8)[3], 107);
+        assert_eq!(pixel(&pixels, 16, 6)[3], 0);
         render(&mut pixels, SIZE, SIZE, [&outline]).unwrap();
         assert_eq!(pixel(&pixels, 16, 9)[3], 255);
         assert_eq!(pixel(&pixels, 16, 8)[3], 0);
@@ -649,7 +650,7 @@ mod tests {
         assert_eq!(drawing.release(Button::Primary, b), Some(true));
         render(&mut pixels, SIZE, SIZE, drawing.marks()).unwrap();
         let only_marker = pixels;
-        assert_eq!(pixel(&only_marker, 16, 16), [0, 0, 128, 128]);
+        assert_eq!(pixel(&only_marker, 16, 16), [0, 0, 107, 107]);
 
         let mut selected = Style {
             brush: Brush::Pen,
@@ -663,7 +664,7 @@ mod tests {
         assert!(drawing.begin(Button::Secondary, rectangle, selected, start));
         assert!(drawing.drag(end));
         render(&mut pixels, SIZE, SIZE, drawing.marks()).unwrap();
-        assert_eq!(pixel(&pixels, 16, 16), [41, 0, 107, 148]);
+        assert_eq!(pixel(&pixels, 16, 16), [41, 0, 90, 131]);
 
         // Cancel while B is visible; stale release and capture-loss cannot bring it back.
         assert!(drawing.undo());
@@ -679,7 +680,7 @@ mod tests {
         assert_eq!(drawing.release(Button::Secondary, end), Some(true));
         render(&mut pixels, SIZE, SIZE, drawing.marks()).unwrap();
         let original = pixels;
-        assert_eq!(pixel(&original, 16, 16), [41, 0, 107, 148]);
+        assert_eq!(pixel(&original, 16, 16), [41, 0, 90, 131]);
         assert_eq!(pixel(&original, 13, 7), [204, 0, 0, 204]);
         assert_eq!(pixel(&original, 22, 7), [0; 4]);
 
@@ -705,7 +706,7 @@ mod tests {
         assert_eq!(drawing.release(Button::Secondary, end), Some(true));
         assert!(!drawing.redo_completed());
         render(&mut pixels, SIZE, SIZE, drawing.marks()).unwrap();
-        assert_eq!(pixel(&pixels, 16, 16), [0, 0, 128, 128]);
+        assert_eq!(pixel(&pixels, 16, 16), [0, 0, 107, 107]);
         assert_eq!(pixel(&pixels, 13, 8), [0, 255, 0, 255]);
     }
 

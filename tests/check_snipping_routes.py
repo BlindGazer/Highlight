@@ -1,6 +1,6 @@
-"""Сверка готовых PNG, не запуск «Ножниц». Нужны три отдельных локальных файла:
-эталон собственной сцены (с пометками и нужной вуалью, без UI), затем два
-неизменённых результата одного выделения: камера и клавиатура соответственно.
+"""Сверка готовых изображений без запуска приложения или «Ножниц».
+Нужны три отдельных локальных файла: эталон всего монитора (с пометками и
+вуалью, без UI), PNG от камеры и PNG выделенной сочетанием клавиш области.
 Эталон должен быть независим от результатов; происхождение файлов проверяет
 оператор. Сравнение строгое: одинаковое пространство RGB, без масштабирования.
 """
@@ -36,6 +36,11 @@ def mismatch(expected, capture):
     return None
 
 
+def compare_routes(scene, camera, keyboard, rect):
+    scene = opaque_rgb(scene)
+    return [mismatch(scene, camera), mismatch(reference_crop(scene, rect), keyboard)]
+
+
 def self_test():
     # Coordinate-coded neutral background with a small two-tone markup layer.
     def pixel(x, y):
@@ -55,7 +60,25 @@ def self_test():
                                 (scene.crop((2, 3, 13, 10)), False), (dirty, False)):
         if (mismatch(expected, image) is None) != should_match:
             raise RuntimeError('Ошибка самопроверки сравнения')
-    print('Синтетическая проверка размеров, сдвига и одного изменённого пикселя пройдена. Ножницы не запускались.')
+    from io import BytesIO
+    file = BytesIO()
+    scene.save(file, 'PNG')
+    file.seek(0)
+    rect = (2, 3, 12, 10)
+    with Image.open(file, formats=['PNG']) as camera:
+        if any(compare_routes(scene, camera, capture, rect)):
+            raise RuntimeError('Полный PNG и выделение должны совпасть с разными областями')
+        if not all(compare_routes(scene, capture, camera, rect)):
+            raise RuntimeError('Подмена камеры выделением или выделения полным кадром не обнаружена')
+    transparent = scene.convert('RGBA')
+    transparent.putpixel((0, 0), (*pixel(0, 0), 0))
+    try:
+        compare_routes(scene, transparent, capture, rect)
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError('Незаметная при сравнении RGB прозрачность не обнаружена')
+    print('Сверка полного PNG и выделенной области прошла в памяти. Ножницы не запускались.')
 
 
 def main():
@@ -76,14 +99,16 @@ def main():
         if any(path.samefile(old) for i, path in enumerate(paths) for old in paths[:i]):
             raise ValueError('Нужны три разных файла')
         with ExitStack() as stack:
-            scene, camera, keyboard = [stack.enter_context(load_png(path)) for path in paths]
-            expected = opaque_rgb(reference_crop(scene, args.rect))
-            results = [mismatch(expected, route) for route in (camera, keyboard)]
+            scene = stack.enter_context(load_png(args.reference))
+            camera = stack.enter_context(load_png(args.camera))
+            keyboard = stack.enter_context(load_png(args.keyboard))
+            results = compare_routes(scene, camera, keyboard, args.rect)
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
         print(f'Проверка не выполнена: {exc}', file=sys.stderr)
         return 2
-    for name, result in zip(('Камера', 'Клавиатура'), results):
-        print(f'{name}: {result or "PNG совпадает с областью эталона"}')
+    for name, success, result in zip(('Камера', 'Клавиатура'),
+            ('PNG совпадает со всем монитором эталона', 'PNG совпадает с выделенной областью эталона'), results):
+        print(f'{name}: {result or success}')
     return int(any(results))
 
 

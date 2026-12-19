@@ -19,7 +19,7 @@ impl Brush {
     pub fn opacity(self) -> u8 {
         match self {
             Self::Pen => 255,
-            Self::Marker => 128,
+            Self::Marker => 107, // r3: 42% of 255, rounded to the nearest byte
         }
     }
 }
@@ -77,7 +77,7 @@ pub enum Tool {
     Outline(Outline),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Geometry {
     Stroke(Vec<Point>),
     Outline {
@@ -130,7 +130,7 @@ fn square_corner(anchor: Point, pointer: Point) -> Point {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mark {
     pub style: Style,
     pub geometry: Geometry,
@@ -156,6 +156,16 @@ pub struct Drawing {
 }
 
 impl Drawing {
+    /// Closing would also discard completed marks that can still be redone.
+    pub fn has_work(&self) -> bool {
+        self.active.is_some() || !self.finished.is_empty() || !self.undone.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_counts(&self) -> (usize, usize, bool) {
+        (self.finished.len(), self.undone.len(), self.active.is_some())
+    }
+
     pub fn begin(&mut self, owner: Button, tool: Tool, style: Style, point: Point) -> bool {
         if self.active.is_some() {
             return false;
