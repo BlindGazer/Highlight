@@ -57,7 +57,7 @@ cargo clippy --locked --release --bin highlight -- -D warnings
 
 `--no-run` only builds the tests. For the migration, use the [current task queue and verification criteria](openspec/changes/h1-mvp/tasks.md#очередь-исполнения-одна-активная-задача). Do not run the full GUI suite on the user's desktop. Historical Win32 probes do not verify GPUI rendering; before an isolated run, check the tool and all its file outputs against the [file placement rules](docs/architecture.md#правило-размещения-файлов).
 
-Neither command checks screenshot contents. See [Ф3 in the final Windows checks](docs/verification/h1-mvp-release.md#финальная-проверка-владельца--только-после-37) for the system capture criterion.
+Neither command checks screenshot contents. See [Ф3 in the final Windows checks](openspec/changes/h1-mvp/tasks.md#финальная-проверка-владельца) for the system capture criterion.
 
 ## Documentation
 

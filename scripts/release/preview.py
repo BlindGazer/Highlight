@@ -62,8 +62,7 @@ def check_run(api, args, pr):
               run['head_repository']['full_name'] == args.repo and run['head_branch'] == pr['head']['ref'] and
               run['head_sha'] == args.sha and run['status'] == 'completed' and run['conclusion'] == 'success' and
               [r['number'] for r in run['pull_requests']] == [args.pr] and
-              run['pull_requests'][0]['base']['ref'] == 'main' and
-              run['pull_requests'][0]['base']['sha'] == pr['base']['sha'], 'Unexpected producer, PR or attempt')
+              run['pull_requests'][0]['base']['ref'] == 'main', 'Unexpected producer, PR or attempt')
     # Reopening or editing a PR can create a different run without changing HEAD.
     page = api.api(f'actions/runs?event=pull_request&head_sha={args.sha}&per_page=100')
     rows = page['workflow_runs']
@@ -80,23 +79,15 @@ def check_run(api, args, pr):
     return run
 
 
-def check_jobs(api, args, merge):
+def check_jobs(api, args):
     page = api.api(f'actions/runs/{args.run}/attempts/{args.attempt}/jobs?per_page=100')
     jobs = page['jobs']
     p.require(len(jobs) == page['total_count'], 'Incomplete job list')
-    for name in ('check', 'package', CANDIDATE, 'qualification / verify'):
+    for name in ('check', CANDIDATE):
         matches = [j for j in jobs if j['name'] == name]
         p.require(len(matches) == 1 and matches[0]['conclusion'] == 'success' and
                   matches[0]['run_id'] == args.run and matches[0]['run_attempt'] == args.attempt,
                   f'Missing successful job: {name}')
-        if name == 'check':
-            p.require(any(s['name'] == f'Check the proposed merge {merge} and release policy' and
-                          s['conclusion'] == 'success' for s in matches[0]['steps']), 'Missing tested merge')
-        if name == 'qualification / verify':
-            step = f'Test install, shortcut and both removals {args.archive} sha256:{args.digest}'
-            successful = {s['name'] for s in matches[0]['steps'] if s['conclusion'] == 'success'}
-            p.require({'Verify build identity, archive and both EXE hashes', step} <= successful,
-                      'Missing installer verification for these bytes')
 
 
 def preview_status(api, args, sha, tag):
@@ -171,24 +162,21 @@ def reconcile(args):
         return 'Cleanup reconciled'
 
     p.require(p.SHA.fullmatch(args.sha) and p.current(pr, args.repo, args.sha), 'Not the current PR HEAD')
-    p.require(min(args.run, args.attempt, args.archive) > 0 and re.fullmatch('[0-9a-f]{64}', args.digest)
-              and re.fullmatch('[0-9a-f]{64}', args.inputs), 'Incomplete approval')
+    p.require(min(args.run, args.attempt, args.archive) > 0 and re.fullmatch('[0-9a-f]{64}', args.inputs),
+              'Incomplete approval')
     run = check_run(api, args, pr)
-    # PR workflows are evaluated on the proposed merge, while packaging uses HEAD.
     verify_inputs(api, args.sha, args.inputs)
-    verify_inputs(api, pr['merge_commit_sha'] or '', args.inputs)
-    check_jobs(api, args, pr['merge_commit_sha'])
-    _, files, _ = p.load_candidate(api, run, 'sha256:' + args.digest, args.archive)
+    check_jobs(api, args)
+    _, files = p.load_candidate(api, run, args.archive)
     notes = api.api(f'contents/{p.NOTES}?ref={args.sha}')
     p.require(notes['encoding'] == 'base64', 'Missing release notes')
     text = p.release_notes(base64.b64decode(notes['content']).decode('utf-8'))
     body = (f'Highlight preview for PR #{args.pr}\n\nHEAD: {args.sha}\n\n'
-            f'Run: {args.run}/{args.attempt} · Archive: {args.archive} · SHA-256: {args.digest}\n\n{text}')
+            f'Run: {args.run}/{args.attempt} · Archive: {args.archive}\n\n{text}')
 
     def current():
         live = api.api(path)
-        if not (p.current(live, args.repo, args.sha) and live['head']['ref'] == pr['head']['ref'] and
-                live['base']['sha'] == pr['base']['sha'] and live['merge_commit_sha'] == pr['merge_commit_sha']):
+        if not p.current(live, args.repo, args.sha) or live['head']['ref'] != pr['head']['ref']:
             return False
         check_run(api, args, live)
         return True
@@ -206,7 +194,7 @@ def main(argv=None):
     for sub in (modes.add_parser('cleanup'), approve):
         sub.add_argument('--repo', required=True)
         sub.add_argument('--pr', required=True, type=int)
-    for name in ('sha', 'run', 'attempt', 'archive', 'digest', 'inputs'):
+    for name in ('sha', 'run', 'attempt', 'archive', 'inputs'):
         approve.add_argument('--' + name, required=True, type=int if name in ('run', 'attempt', 'archive') else str)
     args = parser.parse_args(argv)
     try:

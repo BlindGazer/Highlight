@@ -1,4 +1,4 @@
-"""Exercise PR, installer and owner entry points against one in-memory GitHub."""
+"""Exercise branch builds and owner entry points against one in-memory GitHub."""
 import base64
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
@@ -13,7 +13,6 @@ from scripts.release import preview, publish as p
 
 REPO = 'example/Highlight'
 BASE = '0' * 40
-MERGE = 'c' * 40
 A, B = 'a' * 40, 'b' * 40
 URL = f'https://github.com/{REPO}/releases/tag/mvp'
 TREES = {name: str(i) * 40 for i, name in enumerate(preview.INPUTS, 1)}
@@ -30,10 +29,10 @@ class Model:
         self.others = [dict(tag_name='v1.0.0', prerelease=False), dict(tag_name='another', prerelease=True)]
         self.identity = b'HTTP/2 200\r\nX-OAuth-Scopes: public_repo\r\n\r\n{"login":"example"}'
         self.repo = dict(full_name=REPO, archived=False, disabled=False, permissions=dict(push=True), visibility='public')
-        self.inputs = {sha: TREES.copy() for sha in (A, B, MERGE)}
+        self.inputs = {sha: TREES.copy() for sha in (A, B)}
 
     def event(self, sha, action):
-        self.pr = dict(state='open', base=dict(ref='main', sha=BASE), merge_commit_sha=MERGE,
+        self.pr = dict(state='open', base=dict(ref='main', sha=BASE),
                        head=dict(repo=dict(full_name=REPO), ref='feature/h1-mvp', sha=sha))
         self.run = dict(id=11 if sha == A else 22, head_sha=sha, run_number=5, run_attempt=1, head_branch='feature/h1-mvp',
                         head_repository=dict(full_name=REPO), event='pull_request', path='.github/workflows/windows-exe.yml',
@@ -45,30 +44,19 @@ class Model:
         with zipfile.ZipFile(out, 'w') as archive:
             for name, data in self.files.items():
                 archive.writestr(name, data)
-            archive.writestr('manifest.json', json.dumps(dict(commit=sha, hashes={k:p.digest(v) for k,v in self.files.items()})))
+            archive.writestr('manifest.json', json.dumps(dict(commit=sha)))
         self.blob = out.getvalue()
         archive_id = self.run['id'] + 100
-        digest = p.digest(self.blob)
-        self.artifact = dict(id=archive_id, name='candidate-1', digest='sha256:' + digest, expired=False)
+        self.artifact = dict(id=archive_id, name='candidate-1', expired=False)
         self.env = dict(GITHUB_REPOSITORY=REPO, GITHUB_RUN_ID=str(self.run['id']), GITHUB_RUN_ATTEMPT='1',
-                        ARCHIVE_ID=str(archive_id), ARCHIVE_HASH=digest, CHECK='success', PACKAGE='success', INSTALLER='success',
+                        ARCHIVE_ID=str(archive_id), CHECK='success', TESTS='success', PACKAGE='success',
                         ARCHIVE_URL=f"https://github.com/{REPO}/actions/runs/{self.run['id']}/artifacts/{archive_id}")
         self.payload = dict(number=2, action=action, pull_request=self.pr)
         return ['approve', *OWNER, '--sha', sha, '--run', self.env['GITHUB_RUN_ID'], '--attempt', '1',
-                '--archive', str(archive_id), '--digest', digest, '--inputs', preview.fingerprint(TREES)]
+                '--archive', str(archive_id), '--inputs', preview.fingerprint(TREES)]
 
     def qualify(self):
-        with patch.object(p.Path, 'mkdir'), patch.object(p.Path, 'open'), patch.dict(p.os.environ, GITHUB_OUTPUT='output'), \
-                patch('builtins.open') as output:
-            p.prepare_installer(REPO, self.env['GITHUB_RUN_ID'], self.run['head_sha'], attempt_env=self.env)
-        evidence = ''.join(c.args[0] for c in output.return_value.__enter__.return_value.write.call_args_list)
-        digest = dict(line.split('=', 1) for line in evidence.splitlines())['archive']
-        step = f"Test install, shortcut and both removals {self.env['ARCHIVE_ID']} {digest}"
-        self.jobs = [dict(name=n, conclusion='success') for n in ('check', 'package', 'Highlight / Кандидат PR')]
-        self.jobs[0]['steps'] = [dict(name=f'Check the proposed merge {MERGE} and release policy', conclusion='success')]
-        self.jobs.append(dict(name='qualification / verify', conclusion='success', steps=[
-            dict(name='Verify build identity, archive and both EXE hashes', conclusion='success'),
-            dict(name=step, conclusion='success')]))
+        self.jobs = [dict(name=n, conclusion='success') for n in ('check', 'Highlight / Кандидат PR')]
         for job in self.jobs:
             job.update(run_id=self.run['id'], run_attempt=self.run['run_attempt'])
         self.run.update(status='completed', conclusion='success')
@@ -182,35 +170,31 @@ class PreviewRoute(unittest.TestCase):
         m = self.api
         b = m.event(B, 'synchronize')
         summary = m.qualify()
-        for value in ('PR #2', B, 'попытка 1', 'установка: success', m.env['ARCHIVE_URL'], m.env['ARCHIVE_HASH']):
+        for value in ('PR #2', B, 'попытка 1', 'сборка и упаковка: success', m.env['ARCHIVE_URL'], 'вручную'):
             self.assertIn(value, summary)
         self.assertNotIn(URL, summary)
         self.owner(b[1:], 'invalid choice')
         self.owner(a, 'current PR HEAD')
         self.owner(b[:-2], '--inputs')
-        self.owner(b[:-4] + b[-2:], '--digest')
+        self.owner(b[:-4] + b[-2:], '--archive')
         for obj, key, value, reason in [
             (m.repo, 'archived', True, 'permissions'), (m.repo, 'visibility', 'private', 'permissions'),
             (m.repo, 'permissions', dict(push=False), 'permissions'), (m.repo, 'full_name', 'other/fork', 'permissions'),
             (m.run, 'run_attempt', 2, 'attempt'), (m.artifact, 'id', 999, 'identity'),
-            (m.artifact, 'digest', 'sha256:other', 'tested installer'), (m.artifact, 'expired', True, 'Missing unique'),
+            (m.artifact, 'name', 'candidate-2', 'identity'), (m.artifact, 'expired', True, 'Missing unique'),
             (m.jobs[-1], 'conclusion', 'skipped', 'successful job'), (m.jobs[-1], 'conclusion', 'failure', 'successful job'),
-            (m.jobs[0]['steps'][0], 'name', 'Check the proposed merge and release policy', 'tested merge'),
-            (m.jobs[0]['steps'][0], 'conclusion', 'skipped', 'tested merge'),
-            (m.jobs[1], 'run_id', 11, 'successful job'), (m.jobs[-1], 'run_attempt', 2, 'successful job'),
-            (m.jobs[-1]['steps'][1], 'name', 'Test install, shortcut and both removals 111 sha256:old', 'installer verification'),
-            (m.jobs[-1]['steps'][0], 'conclusion', 'skipped', 'installer verification'),
-            (m.jobs[-1], 'steps', [], 'installer verification'), (m.jobs[1], 'conclusion', 'skipped', 'successful job'),
+            (m.jobs[0], 'run_id', 11, 'successful job'), (m.jobs[-1], 'run_attempt', 2, 'successful job'),
+            (m.jobs[0], 'conclusion', 'skipped', 'successful job'),
             (m.run, 'head_repository', dict(full_name='fork/other'), 'producer'),
             (m.pr['head'], 'repo', dict(full_name='fork/other'), 'internal'),
             (m.run, 'pull_requests', [dict(number=3)], 'producer'), (m.run, 'conclusion', 'failure', 'producer'),
-            (m.inputs[MERGE], '.github', '1', 'Unreviewed'), (m.inputs[B], 'tests', '2', 'Unreviewed'),
+            (m.inputs[B], '.github', 'other', 'Unreviewed'), (m.inputs[B], 'tests', '2', 'Unreviewed'),
             (m.release, 'body', 'Highlight preview for PR #20', 'ownership')]:
             with self.subTest(key=key, value=value), patch.dict(obj, {key:value}):
                 self.owner(b, reason)
         for key, value, reason in [('identity', m.identity.replace(b'public_repo', b'read:user'), 'permissions'),
                                    ('identity', m.identity.replace(b'example', b'other'), 'owner'),
-                                   ('blob', m.blob + b'bad', 'Artifact digest'), ('tag', MERGE, 'ownership')]:
+                                   ('tag', 'c' * 40, 'ownership')]:
             with self.subTest(key=key), patch.object(m, key, value):
                 self.owner(b, reason)
         self.assertNotIn(B, m.statuses)
@@ -289,7 +273,7 @@ class PreviewRoute(unittest.TestCase):
         self.owner(['cleanup', *OWNER])
         self.assertEqual([op for op, _, _ in m.writes[count:]], ['DELETE', 'DELETE'])
 
-    def test_same_head_new_run_or_changed_merge_invalidates_approval(self):
+    def test_new_run_invalidates_approval_but_main_advancing_does_not(self):
         self.publish_a()
         m = self.api
         b = m.event(B, 'synchronize')
@@ -297,14 +281,9 @@ class PreviewRoute(unittest.TestCase):
         m.runs.append(dict(m.run, id=23, run_number=6, conclusion=None, status='queued'))
         self.owner(b, 'Newer run')
         m.runs.pop()
-        def replaced(path, *args, **kwargs):
-            if path.startswith('contents/'):
-                m.pr['merge_commit_sha'] = 'd' * 40
-            return Model.api(m, path, *args, **kwargs)
-        with patch.object(m, 'api', side_effect=replaced):
-            self.owner(b, 'Superseded')
-        self.assertEqual(m.tag, A)
-        self.assertNotIn(B, m.statuses)
+        m.pr['base']['sha'] = 'd' * 40
+        self.owner(b)
+        self.assertEqual(m.tag, B)
 
     def test_no_direct_link_until_both_assets_and_tag_are_confirmed(self):
         m = self.api
@@ -363,30 +342,33 @@ class PreviewRoute(unittest.TestCase):
                 self.owner(cleanup, 'Active PR')
                 self.assertEqual(m.tag, A)
 
-    def test_skipped_install_and_superseded_attempt_cannot_qualify(self):
+    def test_incomplete_build_or_missing_archive_cannot_qualify(self):
         m = self.api
         m.event(A, 'reopened')
-        m.env.update(INSTALLER='skipped', GITHUB_RUN_ATTEMPT='2')
-        with self.assertRaisesRegex(ValueError, 'attempt'):
-            m.qualify()
-        output = io.StringIO()
-        with self.assertRaisesRegex(ValueError, 'Incomplete'):
-            p.candidate_summary(m.payload, m.env, output)
-        self.assertIn('установка: skipped', output.getvalue())
-        self.assertIn('повторите весь запуск', output.getvalue())
-        self.assertNotIn(URL, output.getvalue())
+        for key, value in [('CHECK', 'failure'), ('TESTS', 'failure'), ('PACKAGE', 'skipped'),
+                           ('ARCHIVE_ID', ''), ('ARCHIVE_URL', '')]:
+            with self.subTest(key=key), patch.dict(m.env, {key: value}):
+                output = io.StringIO()
+                with self.assertRaisesRegex(ValueError, 'Incomplete'):
+                    p.candidate_summary(m.payload, m.env, output)
+                self.assertIn('повторите весь запуск', output.getvalue())
+                self.assertNotIn(URL, output.getvalue())
         self.assertFalse(m.writes)
 
     def test_workflow_entry_points(self):
         root = Path(__file__).resolve().parents[2] / '.github/workflows'
-        build, installer, publisher = [(root/name).read_text(encoding='utf-8') for name in
-                                      ('windows-exe.yml', 'installer.yml', 'publish.yml')]
-        for text in (build, installer):
-            self.assertNotIn(': write', text)
-        for text in ('types: [opened, reopened, synchronize, edited]', 'needs: [check, package, qualification]',
-                     'name: ' + preview.CANDIDATE, 'publish.py candidate', 'steps.archive.outputs.artifact-url',
-                     'Check the proposed merge ${{ github.sha }} and release policy',
-                     'archive_id: ${{ needs.package.outputs.archive_id }}', 'INSTALLER: ${{ needs.qualification.result }}'):
+        build = (root/'windows-exe.yml').read_text(encoding='utf-8')
+        publisher = (root/'publish.yml').read_text(encoding='utf-8')
+        self.assertNotIn(': write', build)
+        self.assertEqual(build.count('cargo +stable test'), 1)
+        for text in ('types: [opened, reopened, synchronize, edited]', 'needs: check',
+                      'name: ' + preview.CANDIDATE, 'publish.py candidate', 'steps.archive.outputs.artifact-url',
+                      'ref: ${{ github.event.pull_request.head.sha || github.sha }}',
+                      'github.event.pull_request.head.repo.full_name == github.repository',
+                      'packaging/build.ps1 -FromBuild', 'publish.py manifest'):
             self.assertIn(text, build)
-        self.assertIn('Test install, shortcut and both removals ${{ inputs.archive_id }} sha256:${{ inputs.archive_hash }}', installer)
+        for removed in ('installer.yml', 'installer_run_id', 'qualification', 'Get-FileHash', 'artifact-digest',
+                        'TESTED_DIGEST', 'Missing embedded license', 'proposed merge'):
+            self.assertNotIn(removed, build + publisher)
+        self.assertIn("github.event.workflow_run.head_branch == 'main'", publisher)
         self.assertNotIn('pull_request', publisher)

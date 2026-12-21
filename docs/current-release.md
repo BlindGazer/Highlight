@@ -1,15 +1,37 @@
 ## Русский
 
-- Кнопка камеры теперь сохраняет снимок экрана с пометками в формате PNG. В кадр попадает весь монитор разметки в исходном разрешении. После сохранения или отмены можно сразу продолжить рисовать. Чтобы скопировать только часть экрана, используйте `Win+Shift+S`.
+### Снимки экрана и разметка
+- Кнопка камеры сохраняет в PNG весь монитор с пометками в исходном разрешении.
+- После сохранения снимка или отмены можно сразу продолжить рисовать.
+- `Win+Shift+S` копирует в буфер обмена только выделенную область.
 - После снимка `Ctrl+Z` отменяет последнюю пометку, даже если фокус остался на панели инструментов или в меню.
-- Если выбрана папка черновиков, при выходе по `Esc` Highlight сохраняет экран с пометками в новый PNG. Старые черновики в формате BMP остаются доступны. Очистка черновиков не затрагивает снимки камеры, даже если они лежат в той же папке.
-- При увеличении миниатюр галерея заново создаёт их из оригиналов, поэтому тонкие линии остаются различимыми.
-- Сообщения об ошибках теперь объясняют, почему не удалось сохранить, открыть или удалить черновик и что можно сделать. Если удалена только часть черновиков, Highlight сообщает об этом.
+
+### Черновики и галерея
+- Если выбрана папка черновиков, при выходе по `Esc` Highlight сохраняет экран с пометками в новый PNG.
+- Старые черновики BMP доступны без преобразования.
+- При очистке черновиков снимки камеры сохраняются, даже если лежат в той же папке.
+- При увеличении миниатюр галерея заново создаёт их из оригиналов, чтобы тонкие линии оставались различимыми.
+- Сообщения об ошибках объясняют, почему не удалось сохранить, открыть или удалить черновик и что можно сделать.
+- Если удалена только часть черновиков, Highlight сообщает об этом.
+
+### Установка
+- Переносимое приложение и установщик для Windows x64 доступны для скачивания отдельно, без распаковки архива.
 
 ## English
 
-- The camera button now saves a PNG of the entire monitor you’re annotating, including your marks, at the original resolution. You can keep drawing after saving or canceling. To copy just part of the screen, use `Win+Shift+S`.
-- After taking a screenshot, `Ctrl+Z` undoes the last annotation even if the toolbar or a menu still has focus.
-- If you’ve selected a drafts folder, pressing `Esc` to exit saves the annotated screen as a new PNG. Older BMP drafts remain available. Clearing drafts leaves camera screenshots untouched, even in the same folder.
-- When you enlarge thumbnails, the gallery rebuilds them from the original images to keep fine lines clear.
-- Error messages now explain why a draft couldn’t be saved, opened, or deleted and what you can do next. Highlight also tells you if only some drafts were deleted.
+### Screenshots and Annotations
+- The camera button saves a PNG of the entire monitor with your annotations at the original resolution.
+- You can keep drawing immediately after saving or canceling a screenshot.
+- `Win+Shift+S` copies only the selected area to the clipboard.
+- After a screenshot, `Ctrl+Z` undoes the last annotation even if the toolbar or a menu still has focus.
+
+### Drafts and Gallery
+- If a drafts folder is selected, pressing `Esc` to exit saves the annotated screen as a new PNG.
+- Older BMP drafts remain available without conversion.
+- Clearing drafts leaves camera screenshots untouched, even in the same folder.
+- When you enlarge thumbnails, the gallery rebuilds them from the originals to keep fine lines clear.
+- Error messages explain why a draft could not be saved, opened or deleted and what you can do next.
+- Highlight reports when only some drafts were deleted.
+
+### Installation
+- The portable app and the Windows x64 installer are available as separate downloads. Neither requires extracting an archive.

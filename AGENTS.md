@@ -66,6 +66,7 @@ Read each applicable guide **before** acting. Paths in inline code are relative 
 | In an assigned Highlight Designer session, before producing or revising a mockup, defining the shared visual system, or verifying implementation against a mockup | [Designer skill](.agents/skills/designer/SKILL.md) |
 | Designing, approving, implementing or reviewing a user-visible UI | [Design approval and visual verification](.agents/guides/delivery.md#design-approval-and-visual-verification) |
 | Planning an OpenSpec stage, starting or finishing a Developer task, delivering a build or accepting a release | [Task lifecycle and delivery](.agents/guides/delivery.md) |
+| Starting a new implementation task, recording verified changes, or preparing or reviewing the current GitHub release notes | [Current release changelog](.agents/skills/changelog-update/SKILL.md) |
 | On `/backlog-add` to capture requests without planning them | [Backlog intake](.agents/skills/backlog-add/SKILL.md) |
 | On `/backlog-plan` to discuss and transfer agreed items into the Analyst's plan | [Backlog planning](.agents/skills/backlog-plan/SKILL.md) |
 | On an explicit owner request for a local Git commit | [Commit procedure](.agents/skills/commit/SKILL.md) |

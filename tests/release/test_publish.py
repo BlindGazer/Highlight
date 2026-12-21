@@ -24,62 +24,40 @@ def bundle(record, extra=False):
 
 
 class ReleasePolicy(unittest.TestCase):
-    def test_qualified_exact_members_commit_and_digests(self):
-        record = dict(commit=SHA, hashes={n: p.digest(b) for n, b in FILES.items()})
-        def read(blob, commit=SHA):
-            return p.candidate_files(blob, commit, 'sha256:' + p.digest(blob))
-        self.assertEqual(set(read(bundle(record))[1]), {'highlight.exe', 'Highlight-Setup-x64.exe'})
+    def test_exact_members_and_commit(self):
+        record = dict(commit=SHA)
+        self.assertEqual(set(p.candidate_files(bundle(record), SHA)[1]), {'highlight.exe', 'Highlight-Setup-x64.exe'})
         with self.assertRaisesRegex(ValueError, 'members'):
-            read(bundle(record, extra=True))
+            p.candidate_files(bundle(record, extra=True), SHA)
         with self.assertRaisesRegex(ValueError, 'HEAD'):
-            read(bundle(record), '0' * 40)
-        with self.assertRaisesRegex(ValueError, 'Artifact digest'):
-            p.candidate_files(bundle(record), SHA, 'incorrect')
-        record['hashes'].clear()
-        with self.assertRaisesRegex(ValueError, 'Asset digest'):
-            read(bundle(record))
+            p.candidate_files(bundle(record), '0' * 40)
 
-    def test_installer_receives_only_setup_and_verified_hashes(self):
-        run = dict(id=42, run_attempt=3, head_sha=SHA, head_repository=dict(full_name=REPO),
-                   event='pull_request', conclusion='success', path='.github/workflows/windows-exe.yml')
-        hashes = {n: p.digest(b) for n, b in FILES.items()}
-        blob = bundle(dict(commit=SHA, hashes=hashes))
-        archive = 'sha256:' + p.digest(blob)
-        with patch.object(p, 'GitHub') as gh, patch.object(p.Path, 'mkdir'), patch.object(p.Path, 'open') as setup, \
-                patch.dict(p.os.environ, GITHUB_OUTPUT='output'), patch('builtins.open') as output:
-            api = gh.return_value
-            api.api.side_effect = [run, dict(artifacts=[dict(id=7, digest=archive, expired=False)])]
-            api.raw.return_value = blob
-            p.prepare_installer(REPO, '42', SHA)
-            api.api.assert_called_with('actions/runs/42/artifacts?name=candidate-3')
-            api.raw.assert_called_once_with('actions/artifacts/7/zip')
-            setup.assert_called_once_with('xb')
-            setup.return_value.__enter__.return_value.write.assert_called_once_with(FILES[p.FILES[1]])
-            lines = ''.join(c.args[0] for c in output.return_value.__enter__.return_value.write.call_args_list)
-            self.assertEqual(lines.splitlines(), ['archive=' + archive, 'app=' + hashes[p.FILES[0]],
-                                                  'setup=' + hashes[p.FILES[1]]])
+    def test_manifest_records_only_branch_commit_and_previous_revision(self):
+        with patch.object(p, 'git', return_value=(SHA + '\n').encode()), patch.dict(p.os.environ, BEFORE='a' * 40), \
+                patch.object(p.Path, 'write_text') as write:
+            p.manifest()
+        self.assertEqual(json.loads(write.call_args.args[0]), dict(commit=SHA, before='a' * 40))
 
-    def test_installer_rejects_wrong_source_before_download(self):
-        run = dict(head_sha=SHA, head_repository=dict(full_name=REPO), event='push',
-                   conclusion='success', path='.github/workflows/windows-exe.yml')
-        for change in [dict(head_sha='b' * 40), dict(head_repository=dict(full_name='fork/Highlight')),
-                       dict(conclusion='failure'), dict(path='other'), dict(event='workflow_dispatch')]:
-            with self.subTest(change=change), patch.object(p, 'GitHub') as gh:
-                gh.return_value.api.return_value = dict(run, **change)
-                with self.assertRaisesRegex(ValueError, 'Unexpected installer build'):
-                    p.prepare_installer(REPO, '42', SHA)
-                gh.return_value.raw.assert_not_called()
+    def test_candidate_uses_run_and_attempt_without_installing(self):
+        api = Mock()
+        api.api.return_value = dict(artifacts=[dict(id=7, name='candidate-3', expired=False)])
+        api.raw.return_value = bundle(dict(commit=SHA))
+        _, files = p.load_candidate(api, dict(id=42, run_attempt=3, head_sha=SHA), 7)
+        api.api.assert_called_once_with('actions/runs/42/artifacts?name=candidate-3')
+        api.raw.assert_called_once_with('actions/artifacts/7/zip')
+        self.assertEqual(files, {name.split('/')[-1]: data for name, data in FILES.items()})
 
-    def test_green_build_alone_or_replaced_archive_cannot_publish(self):
+    def test_missing_duplicate_or_expired_archive_cannot_publish(self):
         run = dict(id=42, run_attempt=1, head_sha=SHA, head_branch='main', head_repository=dict(full_name=REPO),
                    event='push', conclusion='success', path='.github/workflows/windows-exe.yml')
-        for tested in ['', 'other-digest']:
-            with self.subTest(tested=tested), patch.object(p, 'GitHub') as gh, patch.object(p, 'cargo_version'), \
+        item = dict(id=7, name='candidate-1', expired=False)
+        for rows in ([], [item, item], [dict(item, expired=True)]):
+            with self.subTest(rows=rows), patch.object(p, 'GitHub') as gh, patch.object(p, 'cargo_version'), \
                     patch.object(p, 'publish') as publish:
                 api = gh.return_value
-                api.api.side_effect = [{'object': {'sha': SHA}}, {'artifacts': [dict(id=7, digest='digest', expired=False)]}]
-                with self.assertRaisesRegex(ValueError, 'Missing installer verification|Not the tested installer archive'):
-                    p.reconcile(dict(workflow_run=run), REPO, tested)
+                api.api.side_effect = [{'object': {'sha': SHA}}, {'artifacts': rows}]
+                with self.assertRaisesRegex(ValueError, 'Missing unique'):
+                    p.reconcile(dict(workflow_run=run), REPO)
                 api.raw.assert_not_called()
                 publish.assert_not_called()
 
@@ -103,7 +81,7 @@ class ReleasePolicy(unittest.TestCase):
     def test_automatic_event_cannot_act_for_the_owner(self):
         with patch.object(p, 'GitHub') as gh:
             p.reconcile(dict(number=2, action='closed'), REPO)
-            p.reconcile(dict(workflow_run=dict(event='pull_request', conclusion='success')), REPO, 'sha256:tested')
+            p.reconcile(dict(workflow_run=dict(event='pull_request', conclusion='success')), REPO)
             gh.assert_not_called()
 
     def test_cleanup_respects_marker_namespace_and_live_state(self):
@@ -177,8 +155,8 @@ class ReleasePolicy(unittest.TestCase):
                    head_sha=SHA, event='push', head_branch='main', id=5, run_attempt=1)
         for version, prior, expected in [('1.0.0', '1.0.0', None), ('1.0.0', '0.9.9', False), ('1.0.0-alpha.1', '0.9.9', True)]:
             with self.subTest(version=version, prior=prior), patch.object(p, 'GitHub') as gh, patch.object(p, 'publish') as write, patch.object(p, 'cargo_version', side_effect=[version, prior]), patch.object(p, 'candidate_files', return_value=({'before': 'a' * 40}, FILES)):
-                gh.return_value.api.side_effect = [{'object': {'sha': SHA}}, {'artifacts': [dict(id=3, digest='digest', expired=False)]}]
-                p.reconcile(dict(workflow_run=run), REPO, 'digest')
+                gh.return_value.api.side_effect = [{'object': {'sha': SHA}}, {'artifacts': [dict(id=3, name='candidate-1', expired=False)]}]
+                p.reconcile(dict(workflow_run=run), REPO)
                 if expected is None:
                     write.assert_not_called()
                 else:

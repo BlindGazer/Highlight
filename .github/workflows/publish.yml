@@ -1,4 +1,4 @@
-name: Publish qualified Highlight builds
+name: Publish Highlight builds
 on:
   workflow_run:
     workflows: [Build Windows EXE]
@@ -6,22 +6,11 @@ on:
 permissions: {}
 
 jobs:
-  installer:
+  publish:
     if: >-
       github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main'
-    permissions:
-      actions: read
-      contents: read
-    uses: ./.github/workflows/installer.yml
-    with:
-      run_id: ${{ format('{0}', github.event.workflow_run.id) }}
-      commit: ${{ github.event.workflow_run.head_sha }}
-
-  publish:
-    needs: installer
-    if: needs.installer.result == 'success' && needs.installer.outputs.archive != ''
     runs-on: ubuntu-latest
     concurrency:
       group: highlight-release-writers
@@ -35,8 +24,7 @@ jobs:
           ref: refs/heads/main
           fetch-depth: 0
           persist-credentials: false
-      - name: Reconcile live state with exact qualified bytes
+      - name: Publish the main build if the version changed
         env:
           GH_TOKEN: ${{ github.token }}
-          TESTED_DIGEST: ${{ needs.installer.outputs.archive }}
         run: python -I -B scripts/release/publish.py reconcile

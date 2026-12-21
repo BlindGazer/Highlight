@@ -36,13 +36,11 @@ def digest(data):
 
 
 def manifest():
-    record = dict(commit=git('rev-parse', 'HEAD').decode().strip(), before=os.getenv('BEFORE'),
-                  hashes={name: digest((ROOT / name).read_bytes()) for name in FILES})
+    record = dict(commit=git('rev-parse', 'HEAD').decode().strip(), before=os.getenv('BEFORE'))
     (ROOT / 'manifest.json').write_text(json.dumps(record), encoding='utf-8')
 
 
-def candidate_files(blob, commit, archive_digest):
-    require('sha256:' + digest(blob) == archive_digest, 'Artifact digest mismatch')
+def candidate_files(blob, commit):
     with zipfile.ZipFile(io.BytesIO(blob)) as archive:
         entries = [entry for entry in archive.infolist() if not entry.is_dir()]
         require(sorted(x.filename for x in entries) == sorted((*FILES, 'manifest.json')), 'Unexpected artifact members')
@@ -50,7 +48,6 @@ def candidate_files(blob, commit, archive_digest):
         record = json.loads(archive.read('manifest.json'))
         require(record['commit'] == commit, 'Artifact HEAD mismatch')
         data = {name: archive.read(name) for name in FILES}
-        require(record['hashes'] == {n: digest(b) for n, b in data.items()}, 'Asset digest mismatch')
         return record, {n.split('/')[-1]: b for n, b in data.items()}
 
 
@@ -183,43 +180,14 @@ def cargo_version(sha):
     return value
 
 
-def load_candidate(api, run, expected_digest=None, expected_id=None):
+def load_candidate(api, run, expected_id=None):
     name = f"candidate-{int(run['run_attempt'])}"
     rows = api.api(f"actions/runs/{int(run['id'])}/artifacts?name={name}")['artifacts']
     require(len(rows) == 1 and not rows[0]['expired'], 'Missing unique build candidate')
     artifact = rows[0]
-    if expected_id is not None:
-        require(artifact['id'] == expected_id and artifact['name'] == name, 'Archive identity changed')
-    if expected_digest is not None:
-        require(expected_digest and artifact['digest'] == expected_digest, 'Not the tested installer archive')
-    record, files = candidate_files(api.raw(f"actions/artifacts/{int(artifact['id'])}/zip"),
-                                    run['head_sha'], artifact['digest'])
-    return record, files, artifact['digest']
-
-
-def prepare_installer(repo, run_id, commit, *, attempt_env=None):
-    api = GitHub(repo)
-    run = api.api(f'actions/runs/{int(run_id)}')
-    require(run['path'] == '.github/workflows/windows-exe.yml' and (attempt_env is not None or run['conclusion'] == 'success')
-            and run['event'] in ('pull_request', 'push') and run['head_repository']['full_name'] == repo
-            and SHA.fullmatch(commit) and run['head_sha'] == commit, 'Unexpected installer build')
-    if attempt_env is not None:
-        require(attempt_env['GITHUB_RUN_ID'] == str(run_id) and run['event'] == 'pull_request' and
-                run['status'] == 'in_progress' and run['run_attempt'] == int(attempt_env['GITHUB_RUN_ATTEMPT']),
-                'Unexpected installer attempt')
-        record, files, archive_digest = load_candidate(api, run, 'sha256:' + attempt_env['ARCHIVE_HASH'],
-                                                       int(attempt_env['ARCHIVE_ID']))
-    else:
-        record, files, archive_digest = load_candidate(api, run)
-    # Never extract arbitrary ZIP paths or run scripts from the artifact.
-    package = ROOT / FILES[1]
-    package.parent.mkdir(parents=True, exist_ok=True)
-    with package.open('xb') as stream:
-        stream.write(files[package.name])
-    with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-        print('archive=' + archive_digest, file=output)
-        print('app=' + record['hashes'][FILES[0]], file=output)
-        print('setup=' + record['hashes'][FILES[1]], file=output)
+    require(artifact['name'] == name and (expected_id is None or artifact['id'] == expected_id),
+            'Archive identity changed')
+    return candidate_files(api.raw(f"actions/artifacts/{int(artifact['id'])}/zip"), run['head_sha'])
 
 
 def candidate_summary(event, env, output):
@@ -228,20 +196,20 @@ def candidate_summary(event, env, output):
             pr['base']['ref'] == 'main', 'Not a PR candidate event')
     print(f"PR #{event['number']} · HEAD `{pr['head']['sha']}` · run {env['GITHUB_RUN_ID']} · "
           f"попытка {env['GITHUB_RUN_ATTEMPT']}\n", file=output)
-    print(f"Проверки: {env['CHECK']}; упаковка: {env['PACKAGE']}; установка: {env['INSTALLER']}.\n", file=output)
+    print(f"Тесты Rust: {env['TESTS']}; сборка и упаковка: {env['PACKAGE']}; итог: {env['CHECK']}.\n", file=output)
     if env['ARCHIVE_URL']:
-        print(f"[Архив {env['ARCHIVE_ID']}]({env['ARCHIVE_URL']}) · SHA-256 `{env['ARCHIVE_HASH']}`\n", file=output)
+        print(f"[Архив {env['ARCHIVE_ID']}]({env['ARCHIVE_URL']})\n", file=output)
     if not eligible(pr, env['GITHUB_REPOSITORY']):
         print('Выдача недоступна: нужна внутренняя ветка feature/ или bugfix/.', file=output)
         return
-    if not all(env[k] for k in ('ARCHIVE_URL', 'ARCHIVE_ID', 'ARCHIVE_HASH')) or not all(
-            env[k] == 'success' for k in ('CHECK', 'PACKAGE', 'INSTALLER')):
+    if not env['ARCHIVE_URL'] or not env['ARCHIVE_ID'] or not all(
+            env[k] == 'success' for k in ('CHECK', 'TESTS', 'PACKAGE')):
         print('Кандидат не подтверждён. Проверьте пропущенные и упавшие шаги, повторите весь запуск.', file=output)
-        raise ValueError('Incomplete PR qualification')
-    print('Это не выпуск. Нужна независимая сверка владельцем. Ссылка появится в «Highlight / Предрелиз».', file=output)
+        raise ValueError('Incomplete PR build')
+    print('Сборка готова. Установку и запуск проверяет владелец вручную. Это не выпуск.', file=output)
 
 
-def reconcile(event, repo, tested_digest=''):
+def reconcile(event, repo):
     # Only the owner entry point can change a PR release, including cleanup.
     run = event.get('workflow_run', {})
     if run.get('event') != 'push' or run.get('head_branch') != 'main':
@@ -266,8 +234,7 @@ def reconcile(event, repo, tested_digest=''):
     if not guard():
         return
     version = cargo_version(commit)
-    require(tested_digest, 'Missing installer verification')
-    record, files, _ = load_candidate(api, run, tested_digest)
+    record, files = load_candidate(api, run)
     before = record['before']
     require(before != '0' * 40, 'No previous main version to compare')
     if cargo_version(before) == version:
@@ -281,14 +248,10 @@ if __name__ == '__main__':
         release_notes(Path(NOTES).read_text(encoding='utf-8'))
     elif sys.argv[1:] == ['manifest']:
         manifest()
-    elif sys.argv[1:] == ['prepare-installer']:
-        prepare_installer(os.environ['GITHUB_REPOSITORY'], os.environ['BUILD_RUN_ID'], os.environ['BUILD_SHA'],
-                          attempt_env=os.environ if os.getenv('GITHUB_EVENT_NAME') == 'pull_request' else None)
     elif sys.argv[1:] == ['candidate']:
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as output:
             candidate_summary(json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes()), os.environ, output)
     elif sys.argv[1:] == ['reconcile']:
-        reconcile(json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_text()), os.environ['GITHUB_REPOSITORY'],
-                  os.getenv('TESTED_DIGEST', ''))
+        reconcile(json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes()), os.environ['GITHUB_REPOSITORY'])
     else:
-        sys.exit('usage: publish.py check-notes|manifest|prepare-installer|candidate|reconcile')
+        sys.exit('usage: publish.py check-notes|manifest|candidate|reconcile')
