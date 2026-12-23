@@ -5,12 +5,14 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
 import zipfile
 
 FILES = ('current/highlight.exe', 'package/Highlight-Setup-x64.exe')
+PR_KINDS = ('installer', 'portable', 'manifest')
 ROOT = Path('target/local-preview')
 SHA = re.compile('[0-9a-f]{40}')
 VERSION = re.compile(r'\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?', re.ASCII)
@@ -40,6 +42,57 @@ def manifest():
     (ROOT / 'manifest.json').write_text(json.dumps(record), encoding='utf-8')
 
 
+def is_text_edit(event):
+    changes = event.get('changes', {})
+    return event['action'] == 'edited' and 'base' not in changes and ('body' in changes or 'title' in changes)
+
+
+def pr_exes(version):
+    require(VERSION.fullmatch(version), 'Invalid PR version')
+    return dict(installer=f'Highlight-Setup-{version}-x64.exe', portable=f'Highlight-Portable-{version}-x64.exe')
+
+
+def pr_names(version, run, attempt):
+    # v4 creates immutable ZIPs. Do not overwrite an earlier attempt's downloads.
+    stems = {kind: name.removesuffix('.exe') for kind, name in pr_exes(version).items()}
+    stems['manifest'] = f'Highlight-Manifest-{version}-x64'
+    return {kind: f'{stem}-r{run}-a{attempt}' for kind, stem in stems.items()}
+
+
+def artifact_url(repo, run, artifact_id):
+    return f'https://github.com/{repo}/actions/runs/{run}/artifacts/{artifact_id}'
+
+
+def opening_header(sha, version, status):
+    return (f'<!-- highlight:candidate:start -->\n## Highlight {version} · Windows x64\n\n'
+            f'HEAD: `{sha}`\n\n{status}\n\n')
+
+
+def download_status(links):
+    return 'Кандидат / Candidate · GitHub Actions\n\n' + links
+
+
+def prepare_pr(env, output):
+    require(git('rev-parse', 'HEAD').decode().strip() == env['HEAD_SHA'], 'Wrong checkout for PR build')
+    version = cargo_version(env['HEAD_SHA'])
+    run, attempt = int(env['GITHUB_RUN_ID']), int(env['GITHUB_RUN_ATTEMPT'])
+    names = pr_names(version, run, attempt)
+    for kind, name in pr_exes(version).items():
+        source = FILES[1] if kind == 'installer' else FILES[0]
+        shutil.copyfile(ROOT / source, ROOT / name)
+        print(f'{kind}_path={(ROOT / name).as_posix()}', file=output)
+        print(f'{kind}_name={names[kind]}', file=output)
+
+
+def pr_member(blob, name, limit):
+    # Read exactly one root member without writing any untrusted path to disk.
+    with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+        entries = archive.infolist()
+        require(len(entries) == 1 and entries[0].orig_filename == name and
+                0 < entries[0].file_size <= limit, f'Unexpected ZIP contents: {name}')
+        return archive.read(entries[0])
+
+
 def candidate_files(blob, commit):
     with zipfile.ZipFile(io.BytesIO(blob)) as archive:
         entries = [entry for entry in archive.infolist() if not entry.is_dir()]
@@ -56,7 +109,8 @@ class GitHub:
         self.prefix = f'repos/{repo}/'
 
     def raw(self, path, *args, data=None):
-        return subprocess.check_output(['gh', 'api', self.prefix + path, *args], input=data)
+        return subprocess.check_output(['gh', 'api', '--hostname', 'github.com', self.prefix + path, *args],
+                                       input=data, timeout=180)
 
     def api(self, path, method='GET', **fields):
         args = ['-X', method]
@@ -145,7 +199,9 @@ def publish(api, tag, commit, note, prerelease, files, guard, preview_number=Non
         if retire:
             retire(previous, guard)
         if ref:
+            require(guard(), 'Superseded before deleting preview tag')
             api.api('git/refs/tags/' + tag, 'DELETE')
+        require(guard(), 'Superseded before deleting preview')
         api.api(f"releases/{previous['id']}", 'DELETE')
         previous = ref = None
     require(not ref or (previous and ref['object']['type'] == 'commit' and ref['object']['sha'] == commit), 'Tag collision')
@@ -165,8 +221,12 @@ def publish(api, tag, commit, note, prerelease, files, guard, preview_number=Non
     for name, data in files.items():
         asset = existing.get(name)
         if asset and asset.get('digest') != wanted[name]:
+            if preview_number:
+                require(guard(), 'Superseded before deleting preview asset')
             api.api(f"releases/assets/{asset['id']}", 'DELETE')
             asset = None
+        if not asset and preview_number:
+            require(guard(), 'Superseded before uploading preview asset')
         asset = asset or api.upload(rid, name, data)
         require(asset['digest'] == wanted[name] and asset['state'] == 'uploaded', 'Upload verification failed')
     require(guard(), 'Superseded before releasing draft')
@@ -188,25 +248,6 @@ def load_candidate(api, run, expected_id=None):
     require(artifact['name'] == name and (expected_id is None or artifact['id'] == expected_id),
             'Archive identity changed')
     return candidate_files(api.raw(f"actions/artifacts/{int(artifact['id'])}/zip"), run['head_sha'])
-
-
-def candidate_summary(event, env, output):
-    pr = event['pull_request']
-    require(event['action'] in ('opened', 'reopened', 'synchronize', 'edited') and
-            pr['base']['ref'] == 'main', 'Not a PR candidate event')
-    print(f"PR #{event['number']} · HEAD `{pr['head']['sha']}` · run {env['GITHUB_RUN_ID']} · "
-          f"попытка {env['GITHUB_RUN_ATTEMPT']}\n", file=output)
-    print(f"Тесты Rust: {env['TESTS']}; сборка и упаковка: {env['PACKAGE']}; итог: {env['CHECK']}.\n", file=output)
-    if env['ARCHIVE_URL']:
-        print(f"[Архив {env['ARCHIVE_ID']}]({env['ARCHIVE_URL']})\n", file=output)
-    if not eligible(pr, env['GITHUB_REPOSITORY']):
-        print('Выдача недоступна: нужна внутренняя ветка feature/ или bugfix/.', file=output)
-        return
-    if not env['ARCHIVE_URL'] or not env['ARCHIVE_ID'] or not all(
-            env[k] == 'success' for k in ('CHECK', 'TESTS', 'PACKAGE')):
-        print('Кандидат не подтверждён. Проверьте пропущенные и упавшие шаги, повторите весь запуск.', file=output)
-        raise ValueError('Incomplete PR build')
-    print('Сборка готова. Установку и запуск проверяет владелец вручную. Это не выпуск.', file=output)
 
 
 def reconcile(event, repo):
@@ -248,10 +289,10 @@ if __name__ == '__main__':
         release_notes(Path(NOTES).read_text(encoding='utf-8'))
     elif sys.argv[1:] == ['manifest']:
         manifest()
-    elif sys.argv[1:] == ['candidate']:
-        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as output:
-            candidate_summary(json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes()), os.environ, output)
+    elif sys.argv[1:] == ['prepare-pr']:
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+            prepare_pr(os.environ, output)
     elif sys.argv[1:] == ['reconcile']:
         reconcile(json.loads(Path(os.environ['GITHUB_EVENT_PATH']).read_bytes()), os.environ['GITHUB_REPOSITORY'])
     else:
-        sys.exit('usage: publish.py check-notes|manifest|candidate|reconcile')
+        sys.exit('usage: publish.py check-notes|manifest|prepare-pr|reconcile')

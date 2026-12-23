@@ -7,12 +7,16 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tomllib
+import zipfile
 
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import bind
+    import candidate as c
     import publish as p
 else:
-    from . import publish as p
+    from . import bind, candidate as c, publish as p
 
 CONTEXT = 'Highlight / Предрелиз'
 CANDIDATE = 'Highlight / Кандидат PR'
@@ -53,41 +57,21 @@ def require_owner(repo):
               info.get('permissions', {}).get('push') and
               (b'repo' in grants or (b'public_repo' in grants and info['visibility'] == 'public')),
               'Cannot verify release and status permissions')
-
-
-def check_run(api, args, pr):
-    run = api.api(f'actions/runs/{args.run}')
-    p.require(run['id'] == args.run and run['run_attempt'] == args.attempt and
-              run['event'] == 'pull_request' and run['path'] == '.github/workflows/windows-exe.yml' and
-              run['head_repository']['full_name'] == args.repo and run['head_branch'] == pr['head']['ref'] and
-              run['head_sha'] == args.sha and run['status'] == 'completed' and run['conclusion'] == 'success' and
-              [r['number'] for r in run['pull_requests']] == [args.pr] and
-              run['pull_requests'][0]['base']['ref'] == 'main', 'Unexpected producer, PR or attempt')
-    # Reopening or editing a PR can create a different run without changing HEAD.
-    page = api.api(f'actions/runs?event=pull_request&head_sha={args.sha}&per_page=100')
-    rows = page['workflow_runs']
-    selected = [r for r in rows if r['id'] == args.run]
-    p.require(len(rows) == page['total_count'] and len(selected) == 1, 'Incomplete run history')
-    # Reruns keep both id and run_number. The list can already show the next attempt.
-    p.require(all(selected[0][key] == run[key] for key in
-                  ('run_attempt', 'status', 'conclusion', 'run_number', 'event', 'path', 'head_sha', 'head_branch'))
-              and selected[0]['head_repository']['full_name'] == args.repo, 'Attempt changed in run history')
-    for row in rows:
-        if (row['path'] == run['path'] and row['head_branch'] == run['head_branch'] and
-                (row['head_repository'] or {}).get('full_name') == args.repo):
-            p.require(row['run_number'] <= run['run_number'], 'Newer run for this HEAD')
-    return run
+    return info.get('id')
 
 
 def check_jobs(api, args):
-    page = api.api(f'actions/runs/{args.run}/attempts/{args.attempt}/jobs?per_page=100')
-    jobs = page['jobs']
-    p.require(len(jobs) == page['total_count'], 'Incomplete job list')
-    for name in ('check', CANDIDATE):
-        matches = [j for j in jobs if j['name'] == name]
-        p.require(len(matches) == 1 and matches[0]['conclusion'] == 'success' and
-                  matches[0]['run_id'] == args.run and matches[0]['run_attempt'] == args.attempt,
-                  f'Missing successful job: {name}')
+    jobs = c.complete_list(api, f'actions/runs/{args.run}/attempts/{args.attempt}/jobs?per_page=100', 'jobs')
+    matches = [j for j in jobs if j['name'] == CANDIDATE]
+    p.require(len(matches) == 1 and matches[0]['status'] == 'completed' and matches[0]['conclusion'] == 'success' and
+              matches[0]['run_id'] == args.run and matches[0]['run_attempt'] == args.attempt,
+              f'Missing successful job: {CANDIDATE}')
+
+
+def content(api, path, sha):
+    item = api.api(f'contents/{path}?ref={sha}')
+    p.require(item['encoding'] == 'base64', f'Missing {path}')
+    return base64.b64decode(item['content']).decode('utf-8')
 
 
 def preview_status(api, args, sha, tag):
@@ -102,7 +86,7 @@ def preview_status(api, args, sha, tag):
                       row['context'] == CONTEXT and
                       ((row['state'] == 'success' and
                         row['target_url'] == f'https://github.com/{args.repo}/releases/tag/{tag}' and
-                        re.fullmatch(rf'PR #{args.pr} · [0-9]+/[0-9]+ · [0-9]+', row['description'])) or
+                        re.fullmatch(rf'PR #{args.pr} · [0-9]+/[0-9]+ · [0-9]+(?:/[0-9]+/[0-9]+)?', row['description'])) or
                        (row['state'] == 'pending' and not row.get('target_url') and
                         row['description'] == withdrawn(args.pr))), 'Preview status ownership changed')
             return row
@@ -126,7 +110,7 @@ def status(api, args, tag, files, body, guard):
               release['html_url'] == url and len(release['assets']) == len(files) and
               assets == {n: 'sha256:' + p.digest(b) for n, b in files.items()}, 'Published preview not confirmed')
     wanted = dict(context=CONTEXT, state='success', target_url=url,
-                  description=f'PR #{args.pr} · {args.run}/{args.attempt} · {args.archive}')
+                  description=f'PR #{args.pr} · {args.run}/{args.attempt} · {args.installer}/{args.portable}/{args.manifest}')
     latest = preview_status(api, args, args.sha, tag)
     p.require(guard(), 'Superseded before status')
     if not latest or not all(latest.get(k) == v for k, v in wanted.items()):
@@ -136,11 +120,13 @@ def status(api, args, tag, files, body, guard):
 
 def reconcile(args):
     p.require(re.fullmatch(r'[A-Za-z0-9-]+/[A-Za-z0-9_.-]+', args.repo) and args.pr > 0, 'Invalid repository or PR')
-    require_owner(args.repo)
+    identity = c.RepositoryIdentity()
+    identity.check(require_owner(args.repo))
     api = p.GitHub(args.repo)
     path = f'pulls/{args.pr}'
     pr = api.api(path)
     p.require(p.eligible(pr, args.repo), 'Not an internal feature or bugfix PR')
+    identity.check_pr(pr)
     tag = p.preview_tag(pr['head']['ref'])
 
     def retire(item, guard):
@@ -155,30 +141,44 @@ def reconcile(args):
     if args.action == 'cleanup':
         def closed():
             live = api.api(path)
+            identity.check_pr(live)
             return (p.eligible(live, args.repo) and live['head']['ref'] == pr['head']['ref'] and
                     (live['state'] == 'closed' or live['base']['ref'] != 'main'))
         p.require(closed(), 'Active PR: do not clean up')
         p.remove_old(api, args.pr, None, closed, tag, retire)
         return 'Cleanup reconciled'
 
-    p.require(p.SHA.fullmatch(args.sha) and p.current(pr, args.repo, args.sha), 'Not the current PR HEAD')
-    p.require(min(args.run, args.attempt, args.archive) > 0 and re.fullmatch('[0-9a-f]{64}', args.inputs),
+    p.require(p.SHA.fullmatch(args.sha) and bind.matches(pr, args.repo, args.pr, args.branch, args.sha),
+              'Not the current PR HEAD or branch')
+    ids = {kind: getattr(args, kind) for kind in p.PR_KINDS}
+    p.require(min(args.run, args.attempt, args.build_run, args.build_attempt, *ids.values()) > 0 and
+              args.run != args.build_run and len(set(ids.values())) == 3 and re.fullmatch('[0-9a-f]{64}', args.inputs),
               'Incomplete approval')
-    run = check_run(api, args, pr)
     verify_inputs(api, args.sha, args.inputs)
-    check_jobs(api, args)
-    _, files = p.load_candidate(api, run, args.archive)
-    notes = api.api(f'contents/{p.NOTES}?ref={args.sha}')
-    p.require(notes['encoding'] == 'base64', 'Missing release notes')
-    text = p.release_notes(base64.b64decode(notes['content']).decode('utf-8'))
+    version = tomllib.loads(content(api, 'Cargo.toml', args.sha))['package']['version']
+    approved = c.Build(args.build_run, args.build_attempt, args.installer, args.portable)
+    expected = bind.manifest(args.repo, args.pr, args.branch, args.sha, version, approved, args.run, args.attempt)
+
+    def checked_files(download):
+        bind.check_manifest(api, expected, args.manifest, identity, download=download)
+        check_jobs(api, args)
+        _, files = c.resolve(api, args.repo, args.branch, args.sha, version, download=download,
+                             expected=approved, identity=identity)
+        return files
+
+    files = checked_files(True)
+    text = p.release_notes(content(api, p.NOTES, args.sha))
     body = (f'Highlight preview for PR #{args.pr}\n\nHEAD: {args.sha}\n\n'
-            f'Run: {args.run}/{args.attempt} · Archive: {args.archive}\n\n{text}')
+            f'Build: {args.build_run}/{args.build_attempt} · Binding: {args.run}/{args.attempt} · '
+            f'Installer: {args.installer} · Portable: {args.portable} · '
+            f'Manifest: {args.manifest}\n\n{text}')
 
     def current():
+        checked_files(False)
         live = api.api(path)
-        if not p.current(live, args.repo, args.sha) or live['head']['ref'] != pr['head']['ref']:
+        if not bind.matches(live, args.repo, args.pr, args.branch, args.sha):
             return False
-        check_run(api, args, live)
+        identity.check_pr(live)
         return True
 
     preview_status(api, args, args.sha, tag)  # Reject a foreign context before changing the release.
@@ -194,12 +194,12 @@ def main(argv=None):
     for sub in (modes.add_parser('cleanup'), approve):
         sub.add_argument('--repo', required=True)
         sub.add_argument('--pr', required=True, type=int)
-    for name in ('sha', 'run', 'attempt', 'archive', 'inputs'):
-        approve.add_argument('--' + name, required=True, type=int if name in ('run', 'attempt', 'archive') else str)
+    for name in ('branch', 'sha', 'build-run', 'build-attempt', 'run', 'attempt', *p.PR_KINDS, 'inputs'):
+        approve.add_argument('--' + name, required=True, type=str if name in ('branch', 'sha', 'inputs') else int)
     args = parser.parse_args(argv)
     try:
         print(reviewed_inputs(args.revision) if args.action == 'inputs' else reconcile(args))
-    except (ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+    except (ValueError, KeyError, TypeError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
         parser.error(str(error))
 
 

@@ -15,7 +15,7 @@
 - Если удалена только часть черновиков, Highlight сообщает об этом.
 
 ### Установка
-- Переносимое приложение и установщик для Windows x64 доступны для скачивания отдельно, без распаковки архива.
+- В разделе Assets выпуска на GitHub переносимое приложение и установщик для Windows x64 доступны как отдельные EXE без распаковки.
 
 ## English
 
@@ -34,4 +34,4 @@
 - Highlight reports when only some drafts were deleted.
 
 ### Installation
-- The portable app and the Windows x64 installer are available as separate downloads. Neither requires extracting an archive.
+- Under Assets in the GitHub release, the portable app and the Windows x64 installer are separate EXEs. Neither requires extraction.

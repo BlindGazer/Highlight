@@ -30,12 +30,13 @@ If a drafts folder is selected, pressing `Esc` to exit with annotations saves th
 
 ### Download Highlight without building it
 
-For regular use, choose a stable [Highlight release](https://github.com/BlindGazer/Highlight/releases). To test a branch, open the latest commit in its PR. **Highlight / Кандидат PR** shows the checks and build archive, not a release. Follow **Highlight / Предрелиз** and match the PR number and full commit SHA against the **Pre-release** description. If the link is missing or the SHA differs, that build has not been confirmed. Under **Assets**, download one file:
+For regular use, choose a stable [Highlight release](https://github.com/BlindGazer/Highlight/releases). Under **Assets**, download the installer `Highlight-Setup-x64.exe` or the portable app `highlight.exe`. These are ready-to-run EXEs. No extraction is needed. **Source code** is not the application.
 
-- `highlight.exe` is portable. Place it in a writable folder and run it.
-- `Highlight-Setup-x64.exe` is the Windows x64 installer. Run it without elevation.
+To test a branch, sign in to GitHub and open **Conversation** on a PR created with the [owner's command](docs/releasing.md#подготовка-pr). In the description next to the commit SHA, choose one ZIP: **Установщик** (installer) or **Portable**. The archive name includes the version, run and attempt. Extract the single EXE: run `Highlight-Setup-<version>-x64.exe` without elevation or place `Highlight-Portable-<version>-x64.exe` in a writable folder. You don't need the manifest. This is a test build, not a release.
 
-No extraction or Rust installation is required. **Source code** is not the application. If no matching release has been published yet, use a local build. [Maintainer release procedure (Russian)](docs/releasing.md).
+The description links to the original commit's artifacts until they expire. If the PR has newer commits, open the **Highlight / Кандидат PR** summary for the latest commit and check its PR number and SHA before downloading.
+
+If **Highlight / Предрелиз** is available, check the PR number and SHA in the **Pre-release** description. Its **Assets** offer the same two versioned EXEs without ZIPs. A different SHA does not confirm the current commit. [Maintainer release procedure (Russian)](docs/releasing.md).
 
 ### Build from source
 

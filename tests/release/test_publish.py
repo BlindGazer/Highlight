@@ -4,7 +4,7 @@ import unittest
 import zipfile
 from unittest.mock import Mock, patch
 
-from scripts.release import publish as p
+from scripts.release import bind, publish as p
 
 
 SHA = 'f' * 40
@@ -24,6 +24,27 @@ def bundle(record, extra=False):
 
 
 class ReleasePolicy(unittest.TestCase):
+    def test_editing_text_never_creates_a_build_or_candidate_summary(self):
+        event = dict(action='edited', pull_request=dict(base=dict(ref='main')))
+        for changes in [dict(body={'from': ''}), dict(title={'from': 'Title'}),
+                        dict(body={'from': 'Text'}, title={'from': 'Title'})]:
+            payload = dict(event, changes=changes)
+            self.assertTrue(p.is_text_edit(payload))
+            with self.assertRaisesRegex(ValueError, 'Not a PR candidate'):
+                bind.binding(Mock(), payload, {}, '1.0.0')
+            self.assertFalse(p.is_text_edit(dict(payload, action='reopened')))
+            changes['base'] = dict(ref={'from': 'other'}, sha={'from': SHA})
+            self.assertFalse(p.is_text_edit(payload))
+        self.assertFalse(p.is_text_edit(event))
+
+    def test_non_head_pr_checkout_is_rejected_before_staging(self):
+        output = io.StringIO()
+        with patch.object(p, 'git', return_value=b'a' * 40), patch.object(p.shutil, 'copyfile') as copy:
+            with self.assertRaisesRegex(ValueError, 'Wrong checkout'):
+                p.prepare_pr(dict(HEAD_SHA=SHA), output)
+            self.assertFalse(output.getvalue())
+            copy.assert_not_called()
+
     def test_exact_members_and_commit(self):
         record = dict(commit=SHA)
         self.assertEqual(set(p.candidate_files(bundle(record), SHA)[1]), {'highlight.exe', 'Highlight-Setup-x64.exe'})
@@ -154,9 +175,12 @@ class ReleasePolicy(unittest.TestCase):
         run = dict(path='.github/workflows/windows-exe.yml', conclusion='success', head_repository=dict(full_name=REPO),
                    head_sha=SHA, event='push', head_branch='main', id=5, run_attempt=1)
         for version, prior, expected in [('1.0.0', '1.0.0', None), ('1.0.0', '0.9.9', False), ('1.0.0-alpha.1', '0.9.9', True)]:
-            with self.subTest(version=version, prior=prior), patch.object(p, 'GitHub') as gh, patch.object(p, 'publish') as write, patch.object(p, 'cargo_version', side_effect=[version, prior]), patch.object(p, 'candidate_files', return_value=({'before': 'a' * 40}, FILES)):
+            with self.subTest(version=version, prior=prior), patch.object(p, 'GitHub') as gh, \
+                    patch.object(p, 'publish') as write, patch.object(p, 'cargo_version', side_effect=[version, prior]):
                 gh.return_value.api.side_effect = [{'object': {'sha': SHA}}, {'artifacts': [dict(id=3, name='candidate-1', expired=False)]}]
+                gh.return_value.raw.return_value = bundle(dict(commit=SHA, before='a' * 40))
                 p.reconcile(dict(workflow_run=run), REPO)
+                gh.return_value.raw.assert_called_once_with('actions/artifacts/3/zip')
                 if expected is None:
                     write.assert_not_called()
                 else:
@@ -164,6 +188,7 @@ class ReleasePolicy(unittest.TestCase):
                     args = write.call_args.args
                     self.assertEqual(args[3], git.return_value.decode())
                     self.assertEqual((args[1], args[4]), ('v' + version, expected))
+                    self.assertEqual(args[5], {name.split('/')[-1]: data for name, data in FILES.items()})
 
     def test_completed_preview_or_alpha_is_never_latest(self):
         for pre in (True, False):
